@@ -13,6 +13,7 @@ import (
 	"github.com/alikilicw/filecosystem-workers/internal/config"
 	"github.com/alikilicw/filecosystem-workers/internal/contracts"
 	imageproc "github.com/alikilicw/filecosystem-workers/internal/processor/image"
+	"github.com/alikilicw/filecosystem-workers/internal/processor/office"
 	"github.com/alikilicw/filecosystem-workers/internal/queue"
 	"github.com/alikilicw/filecosystem-workers/internal/storage"
 	"github.com/alikilicw/filecosystem-workers/internal/worker"
@@ -53,6 +54,16 @@ func run(log *slog.Logger) error {
 	// Prefetch matches parallelism so a worker never reserves messages it
 	// cannot start on while another instance sits idle.
 	broker.RegisterConsumer(contracts.QueueImageJobs, cfg.Concurrency, cfg.Concurrency, imageWorker.Handle)
+	// Documents render their pages with the same libvips the image processor
+	// started, so they need no processor of their own.
+	var converter *office.Client
+	if cfg.GotenbergURL != "" {
+		converter = office.New(cfg.GotenbergURL, cfg.OfficeTimeout)
+	} else {
+		log.Warn("GOTENBERG_URL is not set: office documents cannot be opened")
+	}
+	documentWorker := worker.NewDocumentWorker(store, broker, log, cfg.MaxSourceBytes, cfg.JobTimeout, converter)
+	broker.RegisterConsumer(contracts.QueueDocumentJobs, cfg.DocumentConcurrency, cfg.DocumentConcurrency, documentWorker.Handle)
 
 	if err := broker.Start(ctx); err != nil {
 		return err
@@ -72,7 +83,8 @@ func run(log *slog.Logger) error {
 
 	log.Info("worker ready",
 		"concurrency", cfg.Concurrency,
-		"queues", []string{contracts.QueueImageJobs},
+		"document_concurrency", cfg.DocumentConcurrency,
+		"queues", []string{contracts.QueueImageJobs, contracts.QueueDocumentJobs},
 		"env", cfg.Env,
 	)
 	<-ctx.Done()

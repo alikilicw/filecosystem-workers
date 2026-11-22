@@ -1,19 +1,13 @@
-// Package worker wires a queue delivery to the image processor: fetch the
-// input, make the version, store what it produced and report back over the
-// event exchange.
+// Package worker wires queue deliveries to the processors: fetch the input,
+// make the version, store what it produced and report back over the event
+// exchange. There is one worker per file family.
 package worker
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"path"
-	"strings"
-	"sync"
 	"time"
 
 	"github.com/alikilicw/filecosystem-workers/internal/contracts"
@@ -28,10 +22,8 @@ import (
 const intermediateFactor = 10
 
 type ImageWorker struct {
-	storage   *storage.Storage
-	broker    *queue.Client
+	jobIO
 	processor *imageproc.Processor
-	log       *slog.Logger
 	maxSource int64
 	timeout   time.Duration
 }
@@ -45,10 +37,8 @@ func NewImageWorker(
 	timeout time.Duration,
 ) *ImageWorker {
 	return &ImageWorker{
-		storage:   store,
-		broker:    broker,
+		jobIO:     jobIO{storage: store, broker: broker, log: log},
 		processor: processor,
-		log:       log,
 		maxSource: maxSource,
 		timeout:   timeout,
 	}
@@ -207,83 +197,4 @@ func (w *ImageWorker) edit(ctx context.Context, msg contracts.JobMessage) (contr
 		Encode:          &enc,
 		FinishedAt:      time.Now().UTC(),
 	}, nil
-}
-
-type object struct {
-	key  string
-	data []byte
-	mime string
-	name string
-}
-
-// putAll stores the objects side by side: a job's time is mostly round trips
-// to the bucket, so they should not queue behind each other.
-func (w *ImageWorker) putAll(ctx context.Context, objects ...object) error {
-	errs := make([]error, len(objects))
-	var wg sync.WaitGroup
-	for i, o := range objects {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			errs[i] = w.storage.Put(ctx, o.key, bytes.NewReader(o.data), int64(len(o.data)), o.mime, o.name)
-		}()
-	}
-	wg.Wait()
-	return errors.Join(errs...)
-}
-
-// phases times the steps of one job for the log.
-type phases struct {
-	last time.Time
-	ms   []any
-}
-
-func newPhases() *phases { return &phases{last: time.Now()} }
-
-func (p *phases) mark(name string) {
-	now := time.Now()
-	p.ms = append(p.ms, slog.Int64(name+"_ms", now.Sub(p.last).Milliseconds()))
-	p.last = now
-}
-
-func (p *phases) attr() slog.Attr { return slog.Group("phases", p.ms...) }
-
-func (w *ImageWorker) download(ctx context.Context, key string, limit int64) ([]byte, error) {
-	reader, err := w.storage.Get(ctx, key)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = reader.Close() }()
-
-	// One byte over the limit is enough to tell that the object is too large
-	// without buffering the whole thing.
-	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
-	if err != nil {
-		return nil, fmt.Errorf("read input: %w", err)
-	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("input exceeds %d bytes", limit)
-	}
-	return data, nil
-}
-
-func (w *ImageWorker) publish(ctx context.Context, result contracts.JobResult) error {
-	body, err := json.Marshal(result)
-	if err != nil {
-		return fmt.Errorf("encode job result: %w", err)
-	}
-	if err := w.broker.Publish(ctx, contracts.ExchangeEvents, contracts.RoutingKeyJobResult, body); err != nil {
-		return fmt.Errorf("publish job result: %w", err)
-	}
-	return nil
-}
-
-// resultName keeps the original stem and marks the file as edited, so a
-// download folder full of results stays readable.
-func resultName(sourceName, ext string) string {
-	base := strings.TrimSuffix(sourceName, path.Ext(sourceName))
-	if base == "" {
-		base = "image"
-	}
-	return base + "-edited" + ext
 }

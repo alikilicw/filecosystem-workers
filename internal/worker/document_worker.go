@@ -1,0 +1,651 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/alikilicw/filecosystem-workers/internal/contracts"
+	"github.com/alikilicw/filecosystem-workers/internal/processor/document"
+	"github.com/alikilicw/filecosystem-workers/internal/processor/office"
+	"github.com/alikilicw/filecosystem-workers/internal/processor/pdfcompress"
+	"github.com/alikilicw/filecosystem-workers/internal/processor/pdfrender"
+	"github.com/alikilicw/filecosystem-workers/internal/queue"
+	"github.com/alikilicw/filecosystem-workers/internal/storage"
+)
+
+// documentFactor bounds a document relative to the upload limit: a document
+// joined from several uploads may be larger than any one of them.
+const documentFactor = 4
+
+// DocumentWorker opens and edits PDFs. After a page edit the version's PDF is
+// both what the user downloads and what the next edit starts from: page edits
+// are lossless, so there is no separate intermediate. An export step (split,
+// images, protect) is the exception: its download is the ZIP, image or
+// encrypted PDF it made, while the next edit starts from the parent's PDF.
+type DocumentWorker struct {
+	jobIO
+	maxSource int64
+	timeout   time.Duration
+	// office converts office documents to PDF; nil when no converter is
+	// configured, and then such a file fails.
+	office *office.Client
+}
+
+func NewDocumentWorker(
+	store *storage.Storage,
+	broker *queue.Client,
+	log *slog.Logger,
+	maxSource int64,
+	timeout time.Duration,
+	converter *office.Client,
+) *DocumentWorker {
+	return &DocumentWorker{
+		jobIO:     jobIO{storage: store, broker: broker, log: log},
+		maxSource: maxSource,
+		timeout:   timeout,
+		office:    converter,
+	}
+}
+
+// Handle always reports an outcome, failures included, for the same reason
+// the image worker does: a job that disappears leaves its session locked.
+func (w *DocumentWorker) Handle(ctx context.Context, body []byte) error {
+	var msg contracts.JobMessage
+	if err := json.Unmarshal(body, &msg); err != nil {
+		return fmt.Errorf("decode job message: %w", err)
+	}
+	if msg.JobID == "" || msg.InputKey == "" || msg.OutputPrefix == "" {
+		return fmt.Errorf("job message is missing job_id, input_key or output_prefix")
+	}
+
+	jobCtx, cancel := context.WithTimeout(ctx, w.timeout)
+	defer cancel()
+
+	started := time.Now()
+	result, err := w.process(jobCtx, msg)
+	if err != nil {
+		w.log.Error("document job failed",
+			"job_id", msg.JobID,
+			"operation", msg.Operation,
+			"duration_ms", time.Since(started).Milliseconds(),
+			"error", err,
+		)
+		return w.publish(ctx, contracts.JobResult{
+			JobID:      msg.JobID,
+			Status:     contracts.StatusFailed,
+			Error:      err.Error(),
+			Code:       failureCode(err),
+			FinishedAt: time.Now().UTC(),
+		})
+	}
+
+	w.log.Info("document job succeeded",
+		"job_id", msg.JobID,
+		"operation", msg.Operation,
+		"pages", len(result.Pages),
+		"result_size", result.ResultSize,
+		"duration_ms", time.Since(started).Milliseconds(),
+	)
+	return w.publish(ctx, result)
+}
+
+// errUnreadable marks a failure caused by the file not being a PDF pdfcpu can
+// read, as opposed to the worker's own trouble.
+var errUnreadable = errors.New("unreadable PDF")
+
+func failureCode(err error) string {
+	switch {
+	case errors.Is(err, office.ErrConvert):
+		return contracts.FailConvert
+	case errors.Is(err, document.ErrEncrypted):
+		return contracts.FailEncrypted
+	case errors.Is(err, document.ErrWrongPassword):
+		return contracts.FailWrongPassword
+	case errors.Is(err, document.ErrTooManyPages):
+		return contracts.FailTooManyPages
+	case errors.Is(err, errUnreadable):
+		return contracts.FailUnreadable
+	}
+	return ""
+}
+
+func (w *DocumentWorker) process(ctx context.Context, msg contracts.JobMessage) (contracts.JobResult, error) {
+	switch msg.Operation {
+	case contracts.OpSource:
+		return w.source(ctx, msg)
+	case contracts.OpEdit:
+		return w.edit(ctx, msg)
+	}
+	return contracts.JobResult{}, fmt.Errorf("unknown operation %q", msg.Operation)
+}
+
+// source opens the uploads as one document and renders every page.
+func (w *DocumentWorker) source(ctx context.Context, msg contracts.JobMessage) (contracts.JobResult, error) {
+	inputs := msg.Inputs
+	if len(inputs) == 0 {
+		inputs = []contracts.Input{{Key: msg.InputKey, Name: msg.SourceName, Mime: msg.SourceMime}}
+	}
+
+	clock := newPhases()
+	data, err := w.downloadAll(ctx, inputs)
+	if err != nil {
+		return contracts.JobResult{}, err
+	}
+	clock.mark("download")
+
+	pdfs, converted, err := w.toPDFs(ctx, inputs, data)
+	if err != nil {
+		return contracts.JobResult{}, err
+	}
+	// One password opens every encrypted file of the set: the editor asks for
+	// it once.
+	password := ""
+	for _, in := range inputs {
+		if in.Password != "" {
+			password = in.Password
+			break
+		}
+	}
+	pdf, changed, err := document.Open(ctx, pdfs, password, contracts.MaxDocumentPages)
+	if err != nil {
+		return contracts.JobResult{}, readFailure(err)
+	}
+	changed = changed || converted
+	pages, err := document.Inspect(ctx, pdf)
+	if err != nil {
+		return contracts.JobResult{}, readFailure(err)
+	}
+	clock.mark("open")
+
+	all := make([]int, len(pages))
+	for i := range all {
+		all[i] = i + 1
+	}
+	previews, err := w.render(ctx, pdf, pages, all)
+	if err != nil {
+		return contracts.JobResult{}, err
+	}
+	clock.mark("render")
+
+	infos := make([]contracts.PageInfo, len(pages))
+	objects := make([]object, 0, len(pages)+1)
+	for i, p := range pages {
+		key := pageKey(msg.OutputPrefix, i+1)
+		infos[i] = pageInfo(key, p)
+		objects = append(objects, object{key, previews[i], "image/webp", "page.webp"})
+	}
+
+	// Nothing to rewrite: the upload itself is the version, as for images.
+	resultKey, resultName := msg.InputKey, msg.SourceName
+	if changed {
+		switch {
+		case len(inputs) > 1:
+			resultName = mergedName(msg.SourceName)
+		case converted:
+			resultName = stem(msg.SourceName) + ".pdf"
+		}
+		resultKey = msg.OutputPrefix + keyName(resultName)
+		objects = append(objects, object{resultKey, pdf, "application/pdf", resultName})
+	}
+	if err := w.putAll(ctx, objects...); err != nil {
+		return contracts.JobResult{}, err
+	}
+	clock.mark("upload")
+	w.log.Info("job phases", "job_id", msg.JobID, "inputs", len(inputs), "pages", len(pages), "pdf_bytes", len(pdf), clock.attr())
+
+	return contracts.JobResult{
+		JobID:           msg.JobID,
+		Status:          contracts.StatusSucceeded,
+		ResultKey:       resultKey,
+		ResultName:      resultName,
+		ResultSize:      int64(len(pdf)),
+		ResultMime:      "application/pdf",
+		IntermediateKey: resultKey,
+		PreviewKey:      infos[0].PreviewKey,
+		Pages:           infos,
+		FinishedAt:      time.Now().UTC(),
+	}, nil
+}
+
+// edit makes one version from its parent's PDF.
+func (w *DocumentWorker) edit(ctx context.Context, msg contracts.JobMessage) (contracts.JobResult, error) {
+	if msg.DocStep == nil {
+		return contracts.JobResult{}, errors.New("edit job has no step")
+	}
+	if len(msg.Pages) == 0 {
+		return contracts.JobResult{}, errors.New("edit job has no parent pages")
+	}
+
+	clock := newPhases()
+	pdf, err := w.download(ctx, msg.InputKey, w.maxSource*documentFactor)
+	if err != nil {
+		return contracts.JobResult{}, err
+	}
+	clock.mark("download")
+
+	if msg.DocStep.Op.Exports() {
+		return w.export(ctx, pdf, msg, clock)
+	}
+
+	var (
+		out     []byte
+		infos   []contracts.PageInfo
+		objects []object
+	)
+	switch msg.DocStep.Op {
+	case contracts.DocOrganize:
+		out, infos, err = w.organize(ctx, pdf, msg)
+	case contracts.DocInsert:
+		out, infos, objects, err = w.insert(ctx, pdf, msg)
+	case contracts.DocCompress:
+		out, infos, err = w.compress(ctx, pdf, msg)
+	default:
+		err = fmt.Errorf("unknown document step %q", msg.DocStep.Op)
+	}
+	if err != nil {
+		return contracts.JobResult{}, err
+	}
+	clock.mark("process")
+
+	name := resultName(msg.SourceName, ".pdf")
+	if msg.DocStep.Op == contracts.DocCompress {
+		name = stem(msg.SourceName) + "-compressed.pdf"
+	}
+	resultKey := msg.OutputPrefix + keyName(name)
+	objects = append(objects, object{resultKey, out, "application/pdf", name})
+	if err := w.putAll(ctx, objects...); err != nil {
+		return contracts.JobResult{}, err
+	}
+	clock.mark("upload")
+	w.log.Info("job phases", "job_id", msg.JobID, "step", msg.DocStep.Op, "pages", len(infos), "pdf_bytes", len(out), clock.attr())
+
+	return contracts.JobResult{
+		JobID:           msg.JobID,
+		Status:          contracts.StatusSucceeded,
+		ResultKey:       resultKey,
+		ResultName:      name,
+		ResultSize:      int64(len(out)),
+		ResultMime:      "application/pdf",
+		IntermediateKey: resultKey,
+		PreviewKey:      infos[0].PreviewKey,
+		Pages:           infos,
+		FinishedAt:      time.Now().UTC(),
+	}, nil
+}
+
+// organize rebuilds the page list. No page's content changes, so every
+// preview is the parent's; only the rotation the viewer applies moves.
+func (w *DocumentWorker) organize(ctx context.Context, pdf []byte, msg contracts.JobMessage) ([]byte, []contracts.PageInfo, error) {
+	refs := make([]document.Ref, len(msg.DocStep.Pages))
+	for i, r := range msg.DocStep.Pages {
+		if r.Page < 1 || r.Page > len(msg.Pages) {
+			return nil, nil, fmt.Errorf("page %d does not exist", r.Page)
+		}
+		refs[i] = document.Ref{Page: r.Page, Rotate: r.Rotate}
+	}
+	out, err := document.Organize(ctx, pdf, refs)
+	if err != nil {
+		return nil, nil, err
+	}
+	pages, err := document.Inspect(ctx, out)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(pages) != len(refs) {
+		return nil, nil, fmt.Errorf("organized document has %d pages, want %d", len(pages), len(refs))
+	}
+	infos := make([]contracts.PageInfo, len(pages))
+	for i, p := range pages {
+		infos[i] = pageInfo(msg.Pages[refs[i].Page-1].PreviewKey, p)
+	}
+	return out, infos, nil
+}
+
+// compress makes the PDF smaller. The pages are the same pages, and a
+// thumbnail does not show the difference a lower image quality makes, so
+// every preview is the parent's.
+func (w *DocumentWorker) compress(ctx context.Context, pdf []byte, msg contracts.JobMessage) ([]byte, []contracts.PageInfo, error) {
+	level, ok := pdfcompress.Levels[msg.DocStep.Level]
+	if !ok {
+		return nil, nil, fmt.Errorf("unknown compress level %q", msg.DocStep.Level)
+	}
+	res, err := pdfcompress.Compress(ctx, pdf, level)
+	if err != nil {
+		return nil, nil, err
+	}
+	pages, err := document.Inspect(ctx, res.PDF)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(pages) != len(msg.Pages) {
+		return nil, nil, fmt.Errorf("compressed document has %d pages, want %d", len(pages), len(msg.Pages))
+	}
+	w.log.Info("compressed", "job_id", msg.JobID, "level", msg.DocStep.Level, "images", res.Images,
+		"changed", res.Changed, "bytes_in", len(pdf), "bytes_out", len(res.PDF))
+	infos := make([]contracts.PageInfo, len(pages))
+	for i, p := range pages {
+		infos[i] = pageInfo(msg.Pages[i].PreviewKey, p)
+	}
+	return res.PDF, infos, nil
+}
+
+// insert adds other PDFs' pages and renders only those.
+func (w *DocumentWorker) insert(ctx context.Context, pdf []byte, msg contracts.JobMessage) ([]byte, []contracts.PageInfo, []object, error) {
+	if len(msg.Inputs) == 0 {
+		return nil, nil, nil, errors.New("insert job has no files")
+	}
+	data, err := w.downloadAll(ctx, msg.Inputs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	others, _, err := w.toPDFs(ctx, msg.Inputs, data)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	at := msg.DocStep.At
+	out, err := document.Insert(ctx, pdf, others, at, contracts.MaxDocumentPages)
+	if err != nil {
+		return nil, nil, nil, readFailure(err)
+	}
+	pages, err := document.Inspect(ctx, out)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	added := len(pages) - len(msg.Pages)
+	if added < 1 || at > len(msg.Pages) {
+		return nil, nil, nil, fmt.Errorf("inserted document has %d pages from %d", len(pages), len(msg.Pages))
+	}
+
+	fresh := make([]int, added)
+	for i := range fresh {
+		fresh[i] = at + i + 1
+	}
+	previews, err := w.render(ctx, out, pages, fresh)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	infos := make([]contracts.PageInfo, len(pages))
+	objects := make([]object, 0, added)
+	for i, p := range pages {
+		switch {
+		case i < at:
+			infos[i] = pageInfo(msg.Pages[i].PreviewKey, p)
+		case i < at+added:
+			key := pageKey(msg.OutputPrefix, i+1)
+			infos[i] = pageInfo(key, p)
+			objects = append(objects, object{key, previews[i-at], "image/webp", "page.webp"})
+		default:
+			infos[i] = pageInfo(msg.Pages[i-added].PreviewKey, p)
+		}
+	}
+	return out, infos, objects, nil
+}
+
+// render draws the given pages (1-based) of pdf upright.
+func (w *DocumentWorker) render(ctx context.Context, pdf []byte, pages []document.Page, which []int) ([][]byte, error) {
+	upright, err := document.Upright(ctx, pdf, pages)
+	if err != nil {
+		return nil, err
+	}
+	sizes := make([]pdfrender.Size, len(pages))
+	for i, p := range pages {
+		sizes[i] = pdfrender.Size{Width: p.Width, Height: p.Height}
+	}
+	return pdfrender.Previews(ctx, upright, which, sizes)
+}
+
+// downloadAll fetches the inputs in order, holding the whole set to the
+// document limit as well as each file to the upload limit.
+func (w *DocumentWorker) downloadAll(ctx context.Context, inputs []contracts.Input) ([][]byte, error) {
+	budget := w.maxSource * documentFactor
+	out := make([][]byte, len(inputs))
+	for i, in := range inputs {
+		limit := min(w.maxSource, budget)
+		if limit <= 0 {
+			return nil, fmt.Errorf("inputs exceed %d bytes together", w.maxSource*documentFactor)
+		}
+		data, err := w.download(ctx, in.Key, limit)
+		if err != nil {
+			return nil, fmt.Errorf("file %d: %w", i+1, err)
+		}
+		budget -= int64(len(data))
+		out[i] = data
+	}
+	return out, nil
+}
+
+// readFailure marks errors that come from the file being unreadable, keeping
+// the more specific encrypted and page-limit causes as they are.
+func readFailure(err error) error {
+	if errors.Is(err, document.ErrEncrypted) || errors.Is(err, document.ErrWrongPassword) || errors.Is(err, document.ErrTooManyPages) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", errUnreadable, err)
+}
+
+func pageInfo(previewKey string, p document.Page) contracts.PageInfo {
+	return contracts.PageInfo{PreviewKey: previewKey, Width: p.Width, Height: p.Height, Rotate: p.Rotate}
+}
+
+func pageKey(prefix string, page int) string {
+	return prefix + "pages/" + strconv.Itoa(page) + ".webp"
+}
+
+// keyName is the last segment of a result's key. The CDN names a download
+// after it, so it carries the file's own name; a slash in that name must not
+// open a new level in the bucket.
+func keyName(name string) string {
+	return strings.NewReplacer("/", "_", "\\", "_").Replace(name)
+}
+
+// stem is a file name without its extension, or "document".
+func stem(name string) string {
+	if s := strings.TrimSuffix(name, path.Ext(name)); s != "" {
+		return s
+	}
+	return "document"
+}
+
+func mergedName(first string) string {
+	name := resultName(first, ".pdf")
+	return name[:len(name)-len("-edited.pdf")] + "-merged.pdf"
+}
+
+// toPDFs turns every image among the inputs into a one-page PDF and every
+// office document into the PDF LibreOffice makes of it, leaving the PDFs as
+// they are. converted reports whether anything was.
+func (w *DocumentWorker) toPDFs(ctx context.Context, inputs []contracts.Input, data [][]byte) (pdfs [][]byte, converted bool, err error) {
+	pdfs = make([][]byte, len(data))
+	for i, in := range inputs {
+		kind, ext, _ := contracts.InputMime(in.Mime)
+		if contracts.IsOffice(in.Mime) {
+			if w.office == nil {
+				return nil, false, errors.New("no office converter is configured")
+			}
+			started := time.Now()
+			pdf, err := w.office.Convert(ctx, ext, data[i])
+			if err != nil {
+				return nil, false, fmt.Errorf("file %d: %w", i+1, err)
+			}
+			w.log.Info("office converted", "ext", ext, "bytes", len(data[i]), "pdf_bytes", len(pdf), "duration_ms", time.Since(started).Milliseconds())
+			pdfs[i], converted = pdf, true
+			continue
+		}
+		if kind != contracts.KindImage {
+			pdfs[i] = data[i]
+			continue
+		}
+		img, width, height, err := pdfrender.PageImage(ctx, data[i], in.Mime, contracts.MaxImageSide)
+		if err != nil {
+			return nil, false, readFailure(fmt.Errorf("file %d: %w", i+1, err))
+		}
+		page, err := document.ImagePage(ctx, img, width, height)
+		if err != nil {
+			return nil, false, readFailure(fmt.Errorf("file %d: %w", i+1, err))
+		}
+		pdfs[i], converted = page, true
+	}
+	return pdfs, converted, nil
+}
+
+// output is what an export step made: bytes for a single file, or an
+// archive on disk.
+type output struct {
+	data []byte
+	arc  *archive
+	name string
+	mime string
+}
+
+// export makes the download of an export step. The version keeps the
+// parent's pages and PDF, so the next edit picks up where the parent was.
+func (w *DocumentWorker) export(ctx context.Context, pdf []byte, msg contracts.JobMessage, clock *phases) (contracts.JobResult, error) {
+	var (
+		out output
+		err error
+	)
+	switch msg.DocStep.Op {
+	case contracts.DocSplit:
+		out, err = splitOutput(ctx, pdf, msg)
+	case contracts.DocImages:
+		out, err = imagesOutput(ctx, pdf, msg)
+	case contracts.DocProtect:
+		var data []byte
+		data, err = document.Protect(ctx, pdf, msg.DocStep.Password)
+		out = output{data: data, name: stem(msg.SourceName) + "-protected.pdf", mime: "application/pdf"}
+	default:
+		err = fmt.Errorf("unknown export %q", msg.DocStep.Op)
+	}
+	if out.arc != nil {
+		defer out.arc.discard()
+	}
+	if err != nil {
+		return contracts.JobResult{}, err
+	}
+	clock.mark("process")
+
+	key := msg.OutputPrefix + keyName(out.name)
+	size := int64(len(out.data))
+	if out.arc != nil {
+		if size, err = out.arc.finish(); err != nil {
+			return contracts.JobResult{}, err
+		}
+		err = w.putArchive(ctx, key, out.arc, size, out.name)
+	} else {
+		err = w.putAll(ctx, object{key, out.data, out.mime, out.name})
+	}
+	if err != nil {
+		return contracts.JobResult{}, err
+	}
+	clock.mark("upload")
+	w.log.Info("job phases", "job_id", msg.JobID, "step", msg.DocStep.Op, "pages", len(msg.Pages), "result_bytes", size, clock.attr())
+
+	return contracts.JobResult{
+		JobID:           msg.JobID,
+		Status:          contracts.StatusSucceeded,
+		ResultKey:       key,
+		ResultName:      out.name,
+		ResultSize:      size,
+		ResultMime:      out.mime,
+		IntermediateKey: msg.InputKey,
+		PreviewKey:      msg.Pages[0].PreviewKey,
+		Pages:           msg.Pages,
+		FinishedAt:      time.Now().UTC(),
+	}, nil
+}
+
+// splitOutput cuts the document and zips the parts, each named after the
+// pages it holds.
+func splitOutput(ctx context.Context, pdf []byte, msg contracts.JobMessage) (output, error) {
+	cuts := msg.DocStep.Cuts
+	parts, err := document.Split(ctx, pdf, cuts)
+	if err != nil {
+		return output{}, err
+	}
+	arc, err := newArchive()
+	if err != nil {
+		return output{}, err
+	}
+	base := stem(msg.SourceName)
+	out := output{arc: arc, name: base + "-split.zip", mime: "application/zip"}
+	start := 1
+	for i, part := range parts {
+		end := len(msg.Pages)
+		if i < len(cuts) {
+			end = cuts[i]
+		}
+		pages := strconv.Itoa(start)
+		if end > start {
+			pages += "-" + strconv.Itoa(end)
+		}
+		if err := arc.add(base+"-"+pages+".pdf", part, true); err != nil {
+			return out, err
+		}
+		start = end + 1
+	}
+	return out, nil
+}
+
+// imagesOutput draws the chosen pages as images: one file for one page, a
+// ZIP for several.
+func imagesOutput(ctx context.Context, pdf []byte, msg contracts.JobMessage) (output, error) {
+	step := msg.DocStep
+	pages, err := document.Inspect(ctx, pdf)
+	if err != nil {
+		return output{}, err
+	}
+	which := step.Select
+	if len(which) == 0 {
+		which = make([]int, len(pages))
+		for i := range which {
+			which[i] = i + 1
+		}
+	}
+	upright, err := document.Upright(ctx, pdf, pages)
+	if err != nil {
+		return output{}, err
+	}
+	ext, mime := ".jpg", "image/jpeg"
+	if step.Format == "png" {
+		ext, mime = ".png", "image/png"
+	}
+	draw := func(page int) ([]byte, error) {
+		if page < 1 || page > len(pages) {
+			return nil, fmt.Errorf("page %d does not exist", page)
+		}
+		p := pages[page-1]
+		return pdfrender.Export(ctx, upright, page, pdfrender.Size{Width: p.Width, Height: p.Height},
+			step.DPI, p.Rotate, step.Format, contracts.MaxImageSide)
+	}
+
+	base := stem(msg.SourceName)
+	if len(which) == 1 {
+		data, err := draw(which[0])
+		return output{data: data, name: base + "-page-" + strconv.Itoa(which[0]) + ext, mime: mime}, err
+	}
+
+	arc, err := newArchive()
+	if err != nil {
+		return output{}, err
+	}
+	out := output{arc: arc, name: base + "-images.zip", mime: "application/zip"}
+	width := len(strconv.Itoa(len(pages)))
+	for _, page := range which {
+		data, err := draw(page)
+		if err != nil {
+			return out, err
+		}
+		if err := arc.add(fmt.Sprintf("%s-%0*d%s", base, width, page, ext), data, false); err != nil {
+			return out, err
+		}
+	}
+	return out, nil
+}

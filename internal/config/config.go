@@ -9,12 +9,19 @@ import (
 )
 
 type Config struct {
-	Env             string
-	Concurrency     int
-	MaxSourceBytes  int64
-	JobTimeout      time.Duration
-	ShutdownTimeout time.Duration
-	MetricsAddr     string
+	Env         string
+	Concurrency int
+	// DocumentConcurrency is how many document jobs run at once, on top of
+	// the image jobs.
+	DocumentConcurrency int
+	MaxSourceBytes      int64
+	JobTimeout          time.Duration
+	ShutdownTimeout     time.Duration
+	MetricsAddr         string
+	// GotenbergURL is where office documents are converted to PDF; empty
+	// turns office uploads into failed jobs.
+	GotenbergURL  string
+	OfficeTimeout time.Duration
 
 	RabbitURL string
 	S3        S3Config
@@ -32,13 +39,16 @@ type S3Config struct {
 
 func Load() (Config, error) {
 	cfg := Config{
-		Env:             env("APP_ENV", "development"),
-		Concurrency:     envInt("WORKER_CONCURRENCY", defaultConcurrency()),
-		MaxSourceBytes:  envInt64("MAX_SOURCE_BYTES", 50<<20),
-		JobTimeout:      envDuration("JOB_TIMEOUT", 10*time.Minute),
-		ShutdownTimeout: envDuration("SHUTDOWN_TIMEOUT", 30*time.Second),
-		MetricsAddr:     env("METRICS_ADDR", ":8090"),
-		RabbitURL:       env("RABBITMQ_URL", ""),
+		Env:                 env("APP_ENV", "development"),
+		Concurrency:         envInt("WORKER_CONCURRENCY", defaultConcurrency()),
+		DocumentConcurrency: envInt("DOCUMENT_CONCURRENCY", 2),
+		MaxSourceBytes:      envInt64("MAX_SOURCE_BYTES", 50<<20),
+		JobTimeout:          envDuration("JOB_TIMEOUT", 10*time.Minute),
+		ShutdownTimeout:     envDuration("SHUTDOWN_TIMEOUT", 30*time.Second),
+		MetricsAddr:         env("METRICS_ADDR", ":8090"),
+		GotenbergURL:        env("GOTENBERG_URL", ""),
+		OfficeTimeout:       envDuration("OFFICE_TIMEOUT", 2*time.Minute),
+		RabbitURL:           env("RABBITMQ_URL", ""),
 		S3: S3Config{
 			Endpoint:       env("S3_ENDPOINT", ""),
 			PublicEndpoint: env("S3_PUBLIC_ENDPOINT", ""),
@@ -62,6 +72,9 @@ func Load() (Config, error) {
 	}
 	if cfg.Concurrency < 1 {
 		cfg.Concurrency = 1
+	}
+	if cfg.DocumentConcurrency < 1 {
+		cfg.DocumentConcurrency = 1
 	}
 	return cfg, nil
 }
