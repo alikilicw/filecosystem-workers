@@ -14,6 +14,7 @@ import (
 
 	"github.com/alikilicw/filecosystem-workers/internal/contracts"
 	"github.com/alikilicw/filecosystem-workers/internal/processor/document"
+	"github.com/alikilicw/filecosystem-workers/internal/processor/ocr"
 	"github.com/alikilicw/filecosystem-workers/internal/processor/office"
 	"github.com/alikilicw/filecosystem-workers/internal/processor/pdfcompress"
 	"github.com/alikilicw/filecosystem-workers/internal/processor/pdfrender"
@@ -113,6 +114,8 @@ func failureCode(err error) string {
 		return contracts.FailTooManyPages
 	case errors.Is(err, errUnreadable):
 		return contracts.FailUnreadable
+	case errors.Is(err, ocr.ErrNothingToRead):
+		return contracts.FailNothingToRead
 	}
 	return ""
 }
@@ -253,6 +256,8 @@ func (w *DocumentWorker) edit(ctx context.Context, msg contracts.JobMessage) (co
 		out, infos, objects, err = w.crop(ctx, pdf, msg)
 	case contracts.DocSign:
 		out, infos, objects, err = w.sign(ctx, pdf, msg)
+	case contracts.DocOCR:
+		out, infos, err = w.ocr(ctx, pdf, msg)
 	default:
 		err = fmt.Errorf("unknown document step %q", msg.DocStep.Op)
 	}
@@ -273,6 +278,8 @@ func (w *DocumentWorker) edit(ctx context.Context, msg contracts.JobMessage) (co
 		name = stem(msg.SourceName) + "-cropped.pdf"
 	case contracts.DocSign:
 		name = stem(msg.SourceName) + "-signed.pdf"
+	case contracts.DocOCR:
+		name = stem(msg.SourceName) + "-ocr.pdf"
 	}
 	resultKey := msg.OutputPrefix + keyName(name)
 	objects = append(objects, object{resultKey, out, "application/pdf", name})
@@ -345,6 +352,28 @@ func (w *DocumentWorker) compress(ctx context.Context, pdf []byte, msg contracts
 	}
 	w.log.Info("compressed", "job_id", msg.JobID, "level", msg.DocStep.Level, "images", res.Images,
 		"changed", res.Changed, "bytes_in", len(pdf), "bytes_out", len(res.PDF))
+	infos := make([]contracts.PageInfo, len(pages))
+	for i, p := range pages {
+		infos[i] = pageInfo(msg.Pages[i].PreviewKey, p)
+	}
+	return res.PDF, infos, nil
+}
+
+// ocr lays a text layer over the pages that have no text. The layer is
+// invisible, so every preview is the parent's.
+func (w *DocumentWorker) ocr(ctx context.Context, pdf []byte, msg contracts.JobMessage) ([]byte, []contracts.PageInfo, error) {
+	pages, err := document.Inspect(ctx, pdf)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(pages) != len(msg.Pages) {
+		return nil, nil, fmt.Errorf("document has %d pages, want %d", len(pages), len(msg.Pages))
+	}
+	res, err := ocr.Run(ctx, pdf, pages, ocr.Options{Langs: msg.DocStep.Langs, Force: msg.DocStep.Force})
+	if err != nil {
+		return nil, nil, err
+	}
+	w.log.Info("read text", "job_id", msg.JobID, "langs", msg.DocStep.Langs, "pages_read", len(res.Read), "pages", len(pages))
 	infos := make([]contracts.PageInfo, len(pages))
 	for i, p := range pages {
 		infos[i] = pageInfo(msg.Pages[i].PreviewKey, p)
