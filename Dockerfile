@@ -3,7 +3,7 @@
 FROM golang:1.26-bookworm AS builder
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libvips-dev \
+    && apt-get install -y --no-install-recommends libvips-dev fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
@@ -17,7 +17,7 @@ RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/worker ./cmd/worke
 FROM debian:bookworm-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libvips42 ca-certificates wget \
+    && apt-get install -y --no-install-recommends libvips42 ca-certificates wget fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --create-home filecosystem
 

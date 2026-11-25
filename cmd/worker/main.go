@@ -12,6 +12,7 @@ import (
 
 	"github.com/alikilicw/filecosystem-workers/internal/config"
 	"github.com/alikilicw/filecosystem-workers/internal/contracts"
+	"github.com/alikilicw/filecosystem-workers/internal/processor/document"
 	imageproc "github.com/alikilicw/filecosystem-workers/internal/processor/image"
 	"github.com/alikilicw/filecosystem-workers/internal/processor/office"
 	"github.com/alikilicw/filecosystem-workers/internal/queue"
@@ -61,6 +62,11 @@ func run(log *slog.Logger) error {
 		converter = office.New(cfg.GotenbergURL, cfg.OfficeTimeout)
 	} else {
 		log.Warn("GOTENBERG_URL is not set: office documents cannot be opened")
+	}
+	// Page numbers and watermarks need a font with Turkish letters. Without
+	// one those two tools fail; everything else still works.
+	if err := document.InstallFonts(ctx, cfg.FontDir, os.TempDir()); err != nil {
+		log.Warn("no font for page numbers and watermarks", "dir", cfg.FontDir, "error", err)
 	}
 	documentWorker := worker.NewDocumentWorker(store, broker, log, cfg.MaxSourceBytes, cfg.JobTimeout, converter)
 	broker.RegisterConsumer(contracts.QueueDocumentJobs, cfg.DocumentConcurrency, cfg.DocumentConcurrency, documentWorker.Handle)

@@ -22,6 +22,9 @@ type Config struct {
 	// turns office uploads into failed jobs.
 	GotenbergURL  string
 	OfficeTimeout time.Duration
+	// FontDir holds DejaVuSans.ttf and DejaVuSans-Bold.ttf, the font page
+	// numbers and watermarks are drawn in.
+	FontDir string
 
 	RabbitURL string
 	S3        S3Config
@@ -48,6 +51,7 @@ func Load() (Config, error) {
 		MetricsAddr:         env("METRICS_ADDR", ":8090"),
 		GotenbergURL:        env("GOTENBERG_URL", ""),
 		OfficeTimeout:       envDuration("OFFICE_TIMEOUT", 2*time.Minute),
+		FontDir:             env("FONT_DIR", "/usr/share/fonts/truetype/dejavu"),
 		RabbitURL:           env("RABBITMQ_URL", ""),
 		S3: S3Config{
 			Endpoint:       env("S3_ENDPOINT", ""),

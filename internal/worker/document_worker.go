@@ -246,6 +246,8 @@ func (w *DocumentWorker) edit(ctx context.Context, msg contracts.JobMessage) (co
 		out, infos, objects, err = w.insert(ctx, pdf, msg)
 	case contracts.DocCompress:
 		out, infos, err = w.compress(ctx, pdf, msg)
+	case contracts.DocPageNumbers, contracts.DocWatermark:
+		out, infos, objects, err = w.stamp(ctx, pdf, msg)
 	default:
 		err = fmt.Errorf("unknown document step %q", msg.DocStep.Op)
 	}
@@ -255,8 +257,13 @@ func (w *DocumentWorker) edit(ctx context.Context, msg contracts.JobMessage) (co
 	clock.mark("process")
 
 	name := resultName(msg.SourceName, ".pdf")
-	if msg.DocStep.Op == contracts.DocCompress {
+	switch msg.DocStep.Op {
+	case contracts.DocCompress:
 		name = stem(msg.SourceName) + "-compressed.pdf"
+	case contracts.DocPageNumbers:
+		name = stem(msg.SourceName) + "-numbered.pdf"
+	case contracts.DocWatermark:
+		name = stem(msg.SourceName) + "-watermarked.pdf"
 	}
 	resultKey := msg.OutputPrefix + keyName(name)
 	objects = append(objects, object{resultKey, out, "application/pdf", name})
@@ -334,6 +341,66 @@ func (w *DocumentWorker) compress(ctx context.Context, pdf []byte, msg contracts
 		infos[i] = pageInfo(msg.Pages[i].PreviewKey, p)
 	}
 	return res.PDF, infos, nil
+}
+
+// Font sizes for page numbers, in points, and watermark widths, as a share
+// of the page width, by size step.
+var (
+	numberPoints = map[string]int{contracts.SizeSmall: 9, contracts.SizeMedium: 11, contracts.SizeLarge: 14}
+	markScale    = map[string]float64{contracts.SizeSmall: 0.35, contracts.SizeMedium: 0.55, contracts.SizeLarge: 0.8}
+)
+
+// stamp draws page numbers or a watermark. Every page's content changes, so
+// every page is rendered again.
+func (w *DocumentWorker) stamp(ctx context.Context, pdf []byte, msg contracts.JobMessage) ([]byte, []contracts.PageInfo, []object, error) {
+	s := msg.DocStep
+	var (
+		out []byte
+		err error
+	)
+	if s.Op == contracts.DocPageNumbers {
+		points, ok := numberPoints[s.Size]
+		if !ok {
+			return nil, nil, nil, fmt.Errorf("unknown size %q", s.Size)
+		}
+		out, err = document.AddPageNumbers(ctx, pdf, document.PageNumbers{
+			Template: s.Text, Position: s.Position, Start: s.Start, SkipFirst: s.SkipFirst, Points: points,
+		})
+	} else {
+		scale, ok := markScale[s.Size]
+		if !ok {
+			return nil, nil, nil, fmt.Errorf("unknown size %q", s.Size)
+		}
+		out, err = document.AddWatermark(ctx, pdf, document.Watermark{
+			Text: s.Text, Scale: scale, Diagonal: s.Diagonal, Color: s.Color, Opacity: s.Opacity,
+		})
+	}
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	pages, err := document.Inspect(ctx, out)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(pages) != len(msg.Pages) {
+		return nil, nil, nil, fmt.Errorf("stamped document has %d pages, want %d", len(pages), len(msg.Pages))
+	}
+	all := make([]int, len(pages))
+	for i := range all {
+		all[i] = i + 1
+	}
+	previews, err := w.render(ctx, out, pages, all)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	infos := make([]contracts.PageInfo, len(pages))
+	objects := make([]object, len(pages))
+	for i, p := range pages {
+		key := pageKey(msg.OutputPrefix, i+1)
+		infos[i] = pageInfo(key, p)
+		objects[i] = object{key, previews[i], "image/webp", "page.webp"}
+	}
+	return out, infos, objects, nil
 }
 
 // insert adds other PDFs' pages and renders only those.
