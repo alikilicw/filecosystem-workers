@@ -190,7 +190,9 @@ func (w *DocumentWorker) source(ctx context.Context, msg contracts.JobMessage) (
 	resultKey, resultName := msg.InputKey, msg.SourceName
 	if changed {
 		switch {
-		case len(inputs) > 1:
+		// Photos or scans of pages make a PDF, they are not merged into one:
+		// it is named after the first, as a single image's PDF is.
+		case len(inputs) > 1 && !allImages(inputs):
 			resultName = mergedName(msg.SourceName)
 		case converted:
 			resultName = stem(msg.SourceName) + ".pdf"
@@ -614,6 +616,15 @@ func stem(name string) string {
 		return s
 	}
 	return "document"
+}
+
+func allImages(inputs []contracts.Input) bool {
+	for _, in := range inputs {
+		if kind, _, _ := contracts.InputMime(in.Mime); kind != contracts.KindImage {
+			return false
+		}
+	}
+	return true
 }
 
 func mergedName(first string) string {
