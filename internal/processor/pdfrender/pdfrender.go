@@ -13,10 +13,12 @@ import (
 )
 
 const (
-	// previewLongSide is the long side of a page preview in pixels: enough
-	// for a sharp thumbnail in a page grid on a high-density screen, small
-	// enough that a 300-page document stays a few megabytes of previews.
-	previewLongSide = 480
+	// previewLongSide is the long side of a page preview in pixels. The
+	// editor shows pages up to about 1000 CSS pixels tall (the large steps of
+	// its list view), so anything smaller shows as a blur there; the grid's
+	// small tiles downscale the same image. Around 60–120 KB a page as WebP,
+	// so a 300-page document is a few tens of megabytes of previews.
+	previewLongSide = 1000
 	previewQuality  = 72
 	minDPI          = 8
 	maxDPI          = 200

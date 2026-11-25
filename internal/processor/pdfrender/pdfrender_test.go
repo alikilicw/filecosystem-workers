@@ -89,11 +89,12 @@ func TestPreviews(t *testing.T) {
 }
 
 func TestDPIFor(t *testing.T) {
-	if got := dpiFor(Size{595, 842}); got != 41 {
+	if got := dpiFor(Size{595, 842}); got != 86 {
 		t.Fatalf("A4: got %d dpi", got)
 	}
-	if got := dpiFor(Size{3370, 4768}); got != minDPI {
-		t.Fatalf("A0 should clamp to %d, got %d", minDPI, got)
+	// 14400 pt (200 in) is the largest page PDF allows.
+	if got := dpiFor(Size{14400, 14400}); got != minDPI {
+		t.Fatalf("a 200 in page should clamp to %d, got %d", minDPI, got)
 	}
 	if got := dpiFor(Size{0, 0}); got != 72 {
 		t.Fatalf("degenerate page: got %d", got)
