@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -248,6 +249,10 @@ func (w *DocumentWorker) edit(ctx context.Context, msg contracts.JobMessage) (co
 		out, infos, err = w.compress(ctx, pdf, msg)
 	case contracts.DocPageNumbers, contracts.DocWatermark:
 		out, infos, objects, err = w.stamp(ctx, pdf, msg)
+	case contracts.DocCrop:
+		out, infos, objects, err = w.crop(ctx, pdf, msg)
+	case contracts.DocSign:
+		out, infos, objects, err = w.sign(ctx, pdf, msg)
 	default:
 		err = fmt.Errorf("unknown document step %q", msg.DocStep.Op)
 	}
@@ -264,6 +269,10 @@ func (w *DocumentWorker) edit(ctx context.Context, msg contracts.JobMessage) (co
 		name = stem(msg.SourceName) + "-numbered.pdf"
 	case contracts.DocWatermark:
 		name = stem(msg.SourceName) + "-watermarked.pdf"
+	case contracts.DocCrop:
+		name = stem(msg.SourceName) + "-cropped.pdf"
+	case contracts.DocSign:
+		name = stem(msg.SourceName) + "-signed.pdf"
 	}
 	resultKey := msg.OutputPrefix + keyName(name)
 	objects = append(objects, object{resultKey, out, "application/pdf", name})
@@ -378,29 +387,86 @@ func (w *DocumentWorker) stamp(ctx context.Context, pdf []byte, msg contracts.Jo
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	infos, objects, err := w.redraw(ctx, out, msg, nil)
+	return out, infos, objects, err
+}
+
+// crop narrows the crop box of the selected pages, all when none are.
+func (w *DocumentWorker) crop(ctx context.Context, pdf []byte, msg contracts.JobMessage) ([]byte, []contracts.PageInfo, []object, error) {
+	s := msg.DocStep
+	if s.Box == nil {
+		return nil, nil, nil, errors.New("crop job has no box")
+	}
+	out, err := document.Crop(ctx, pdf, document.Rect{X: s.Box.X, Y: s.Box.Y, W: s.Box.W, H: s.Box.H}, s.Select)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	infos, objects, err := w.redraw(ctx, out, msg, s.Select)
+	return out, infos, objects, err
+}
+
+// sign draws the uploaded signature image at each of the step's places.
+func (w *DocumentWorker) sign(ctx context.Context, pdf []byte, msg contracts.JobMessage) ([]byte, []contracts.PageInfo, []object, error) {
+	s := msg.DocStep
+	if len(msg.Inputs) != 1 {
+		return nil, nil, nil, fmt.Errorf("sign job has %d images, want 1", len(msg.Inputs))
+	}
+	image, err := w.download(ctx, msg.Inputs[0].Key, w.maxSource)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("signature: %w", err)
+	}
+	places := make([]document.Placement, len(s.Places))
+	var touched []int
+	for i, p := range s.Places {
+		places[i] = document.Placement{Page: p.Page, Rect: document.Rect{X: p.Box.X, Y: p.Box.Y, W: p.Box.W, H: p.Box.H}}
+		if !slices.Contains(touched, p.Page) {
+			touched = append(touched, p.Page)
+		}
+	}
+	out, err := document.Sign(ctx, pdf, image, places)
+	if err != nil {
+		if errors.Is(err, document.ErrBadImage) {
+			return nil, nil, nil, fmt.Errorf("%w: %w", errUnreadable, err)
+		}
+		return nil, nil, nil, err
+	}
+	slices.Sort(touched)
+	infos, objects, err := w.redraw(ctx, out, msg, touched)
+	return out, infos, objects, err
+}
+
+// redraw lists the pages of out, an edit of the parent that keeps its page
+// count, and renders changed (1-based, every page when empty) again; every
+// other page keeps the parent's preview.
+func (w *DocumentWorker) redraw(ctx context.Context, out []byte, msg contracts.JobMessage, changed []int) ([]contracts.PageInfo, []object, error) {
 	pages, err := document.Inspect(ctx, out)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	if len(pages) != len(msg.Pages) {
-		return nil, nil, nil, fmt.Errorf("stamped document has %d pages, want %d", len(pages), len(msg.Pages))
+		return nil, nil, fmt.Errorf("edited document has %d pages, want %d", len(pages), len(msg.Pages))
 	}
-	all := make([]int, len(pages))
-	for i := range all {
-		all[i] = i + 1
+	if len(changed) == 0 {
+		changed = make([]int, len(pages))
+		for i := range changed {
+			changed[i] = i + 1
+		}
 	}
-	previews, err := w.render(ctx, out, pages, all)
+	previews, err := w.render(ctx, out, pages, changed)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	infos := make([]contracts.PageInfo, len(pages))
-	objects := make([]object, len(pages))
 	for i, p := range pages {
-		key := pageKey(msg.OutputPrefix, i+1)
-		infos[i] = pageInfo(key, p)
+		infos[i] = pageInfo(msg.Pages[i].PreviewKey, p)
+	}
+	objects := make([]object, len(changed))
+	for i, nr := range changed {
+		key := pageKey(msg.OutputPrefix, nr)
+		infos[nr-1] = pageInfo(key, pages[nr-1])
 		objects[i] = object{key, previews[i], "image/webp", "page.webp"}
 	}
-	return out, infos, objects, nil
+	return infos, objects, nil
 }
 
 // insert adds other PDFs' pages and renders only those.

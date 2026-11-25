@@ -249,47 +249,15 @@ func isolateContents(ctx context.Context, pdf []byte) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("page %d: %w", nr, err)
 		}
-		contents, found := d.Find("Contents")
-		if !found || contents == nil {
+		if _, found := d.Find("Contents"); !found {
 			// pdfcpu gives a page without contents a new stream of its own.
 			continue
 		}
-		var rest types.Array
-		switch v := contents.(type) {
-		case types.Array:
-			rest = v
-		case types.IndirectRef:
-			// Contents may point at an array object rather than a stream.
-			obj, err := pctx.Dereference(v)
-			if err != nil {
-				return nil, fmt.Errorf("page %d contents: %w", nr, err)
-			}
-			if a, ok := obj.(types.Array); ok {
-				rest = a
-			} else {
-				rest = types.Array{v}
-			}
-		default:
-			return nil, fmt.Errorf("page %d contents: unexpected %T", nr, contents)
+		if err := wrapContents(pctx, d, []byte{'\n'}, nil); err != nil {
+			return nil, fmt.Errorf("page %d: %w", nr, err)
 		}
-		sd, err := pctx.NewStreamDictForBuf([]byte{'\n'})
-		if err != nil {
-			return nil, err
-		}
-		if err := sd.Encode(); err != nil {
-			return nil, err
-		}
-		ir, err := pctx.IndRefForNewObject(*sd)
-		if err != nil {
-			return nil, err
-		}
-		d.Update("Contents", append(types.Array{*ir}, rest...))
 	}
-	var out bytes.Buffer
-	if err := api.WriteContext(ctx, pctx, &out); err != nil {
-		return nil, fmt.Errorf("write PDF: %w", err)
-	}
-	return out.Bytes(), nil
+	return write(ctx, pctx)
 }
 
 // escapeText keeps a % in the text from being read as one of pdfcpu's
