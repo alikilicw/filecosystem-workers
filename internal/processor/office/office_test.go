@@ -11,12 +11,13 @@ import (
 )
 
 func TestConvert(t *testing.T) {
-	var gotName string
+	var gotName, gotPaper string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/forms/libreoffice/convert" {
+		if r.URL.Path != "/forms/libreoffice/convert" && r.URL.Path != "/forms/chromium/convert/html" {
 			http.NotFound(w, r)
 			return
 		}
+		gotPaper = r.FormValue("paperWidth")
 		file, header, err := r.FormFile("files")
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -48,8 +49,16 @@ func TestConvert(t *testing.T) {
 	if err != nil || string(pdf) != "%PDF-1.7 converted" {
 		t.Fatalf("convert: %q, %v", pdf, err)
 	}
-	if gotName != "document.docx" {
-		t.Errorf("file name %q", gotName)
+	if gotName != "document.docx" || gotPaper != "" {
+		t.Errorf("file name %q, paper %q", gotName, gotPaper)
+	}
+
+	// A web page goes to Chromium, as index.html, on A4.
+	if _, err := c.Convert(ctx, ".html", []byte("<p>hi</p>")); err != nil {
+		t.Fatalf("html: %v", err)
+	}
+	if gotName != "index.html" || gotPaper != "8.27" {
+		t.Errorf("html: file name %q, paper %q", gotName, gotPaper)
 	}
 
 	for input, wantConvert := range map[string]bool{"broken": true, "crash": true, "slow": true, "busy": false, "html": false} {

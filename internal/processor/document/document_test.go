@@ -340,3 +340,27 @@ func TestImagePage(t *testing.T) {
 		t.Fatalf("a wide image wants a landscape A4 page, got %+v", p)
 	}
 }
+
+func TestRewriteRecoversCutOffFile(t *testing.T) {
+	pdf := makePDF(t, 3, "A4")
+	conf := config()
+	conf.WriteXRefStream, conf.WriteObjectStream = false, false
+	var classic bytes.Buffer
+	if err := api.Optimize(context.Background(), bytes.NewReader(pdf), &classic, conf, nil); err != nil {
+		t.Fatal(err)
+	}
+	at := bytes.Index(classic.Bytes(), []byte("\nxref"))
+	if at < 0 {
+		t.Fatal("no cross-reference table to cut")
+	}
+	fixed, err := Rewrite(context.Background(), classic.Bytes()[:at+1], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(fixed, []byte("startxref")) || !bytes.HasSuffix(bytes.TrimSpace(fixed), []byte("%%EOF")) {
+		t.Error("rewritten file is not whole")
+	}
+	if n := len(inspect(t, fixed)); n != 3 {
+		t.Errorf("%d pages, want 3", n)
+	}
+}

@@ -127,6 +127,22 @@ func plain(ctx context.Context, in []byte, password string) (out []byte, decrypt
 	return buf.Bytes(), true, nil
 }
 
+// Rewrite writes pdf out again from what pdfcpu reads of it: a fresh
+// cross-reference table and trailer, without encryption. pdfcpu recovers a
+// file cut off before its table by scanning it for objects, which qpdf does
+// not when the trailer is gone too, so it is the repair of last resort.
+func Rewrite(ctx context.Context, pdf []byte, password string) ([]byte, error) {
+	in, _, err := plain(ctx, pdf, password)
+	if err != nil {
+		return nil, err
+	}
+	pctx, err := api.ReadValidateAndOptimize(ctx, bytes.NewReader(in), config(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("read PDF: %w", err)
+	}
+	return write(ctx, pctx)
+}
+
 // ImagePage makes a one-page PDF of an image: an A4 page turned to match the
 // image, with the image centred and as large as fits. The image must be a
 // JPEG or a PNG; the worker converts anything else first.

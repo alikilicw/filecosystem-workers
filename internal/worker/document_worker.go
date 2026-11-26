@@ -16,8 +16,10 @@ import (
 	"github.com/alikilicw/filecosystem-workers/internal/processor/document"
 	"github.com/alikilicw/filecosystem-workers/internal/processor/ocr"
 	"github.com/alikilicw/filecosystem-workers/internal/processor/office"
+	"github.com/alikilicw/filecosystem-workers/internal/processor/pdfa"
 	"github.com/alikilicw/filecosystem-workers/internal/processor/pdfcompress"
 	"github.com/alikilicw/filecosystem-workers/internal/processor/pdfrender"
+	"github.com/alikilicw/filecosystem-workers/internal/processor/qpdf"
 	"github.com/alikilicw/filecosystem-workers/internal/processor/word"
 	"github.com/alikilicw/filecosystem-workers/internal/queue"
 	"github.com/alikilicw/filecosystem-workers/internal/storage"
@@ -108,6 +110,10 @@ func (w *DocumentWorker) Handle(ctx context.Context, body []byte) error {
 // read, as opposed to the worker's own trouble.
 var errUnreadable = errors.New("unreadable PDF")
 
+// errNothingToFlatten means a flatten step found no form field or
+// annotation on any page.
+var errNothingToFlatten = errors.New("nothing to flatten")
+
 func failureCode(err error) string {
 	switch {
 	case errors.Is(err, office.ErrConvert):
@@ -124,6 +130,12 @@ func failureCode(err error) string {
 		return contracts.FailNothingToRead
 	case errors.Is(err, word.ErrConvert):
 		return contracts.FailWord
+	case errors.Is(err, errNothingToFlatten):
+		return contracts.FailNothingToFlatten
+	case errors.Is(err, pdfa.ErrFonts):
+		return contracts.FailPDFAFonts
+	case errors.Is(err, pdfa.ErrUnsupported):
+		return contracts.FailPDFA
 	}
 	return ""
 }
@@ -165,15 +177,23 @@ func (w *DocumentWorker) source(ctx context.Context, msg contracts.JobMessage) (
 			break
 		}
 	}
-	pdf, changed, err := document.Open(ctx, pdfs, password, contracts.MaxDocumentPages)
+	// The repair tool rebuilds every PDF before reading it; any other tool
+	// only when a PDF does not read as it is.
+	repaired := false
+	if msg.Repair {
+		pdfs, repaired = w.repair(ctx, msg.JobID, inputs, pdfs, password)
+	}
+	pdf, changed, pages, err := openPages(ctx, pdfs, password)
+	if err != nil && !repaired && damaged(err) {
+		if fixed, ok := w.repair(ctx, msg.JobID, inputs, pdfs, password); ok {
+			pdf, changed, pages, err = openPages(ctx, fixed, password)
+			repaired = err == nil
+		}
+	}
 	if err != nil {
 		return contracts.JobResult{}, readFailure(err)
 	}
-	changed = changed || converted
-	pages, err := document.Inspect(ctx, pdf)
-	if err != nil {
-		return contracts.JobResult{}, readFailure(err)
-	}
+	changed = changed || converted || repaired
 	clock.mark("open")
 
 	all := make([]int, len(pages))
@@ -204,6 +224,8 @@ func (w *DocumentWorker) source(ctx context.Context, msg contracts.JobMessage) (
 			resultName = mergedName(msg.SourceName)
 		case converted:
 			resultName = stem(msg.SourceName) + ".pdf"
+		case msg.Repair:
+			resultName = stem(msg.SourceName) + "-repaired.pdf"
 		}
 		resultKey = msg.OutputPrefix + keyName(resultName)
 		objects = append(objects, object{resultKey, pdf, "application/pdf", resultName})
@@ -268,6 +290,8 @@ func (w *DocumentWorker) edit(ctx context.Context, msg contracts.JobMessage) (co
 		out, infos, objects, err = w.sign(ctx, pdf, msg)
 	case contracts.DocOCR:
 		out, infos, err = w.ocr(ctx, pdf, msg)
+	case contracts.DocFlatten:
+		out, infos, objects, err = w.flatten(ctx, pdf, msg)
 	default:
 		err = fmt.Errorf("unknown document step %q", msg.DocStep.Op)
 	}
@@ -290,6 +314,8 @@ func (w *DocumentWorker) edit(ctx context.Context, msg contracts.JobMessage) (co
 		name = stem(msg.SourceName) + "-signed.pdf"
 	case contracts.DocOCR:
 		name = stem(msg.SourceName) + "-ocr.pdf"
+	case contracts.DocFlatten:
+		name = stem(msg.SourceName) + "-flattened.pdf"
 	}
 	resultKey := msg.OutputPrefix + keyName(name)
 	objects = append(objects, object{resultKey, out, "application/pdf", name})
@@ -389,6 +415,28 @@ func (w *DocumentWorker) ocr(ctx context.Context, pdf []byte, msg contracts.JobM
 		infos[i] = pageInfo(msg.Pages[i].PreviewKey, p)
 	}
 	return res.PDF, infos, nil
+}
+
+// flatten draws form fields and annotations into the pages that have them,
+// and renders those again.
+func (w *DocumentWorker) flatten(ctx context.Context, pdf []byte, msg contracts.JobMessage) ([]byte, []contracts.PageInfo, []object, error) {
+	touched, err := document.Annotated(ctx, pdf)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(touched) == 0 {
+		return nil, nil, nil, errNothingToFlatten
+	}
+	out, err := qpdf.Flatten(ctx, pdf)
+	if err != nil {
+		if errors.Is(err, qpdf.ErrUnrecoverable) {
+			return nil, nil, nil, fmt.Errorf("%w: %w", errUnreadable, err)
+		}
+		return nil, nil, nil, err
+	}
+	w.log.Info("flattened", "job_id", msg.JobID, "pages", touched)
+	infos, objects, err := w.redraw(ctx, out, msg, touched)
+	return out, infos, objects, err
 }
 
 // Font sizes for page numbers, in points, and watermark widths, as a share
@@ -594,6 +642,74 @@ func (w *DocumentWorker) downloadAll(ctx context.Context, inputs []contracts.Inp
 	return out, nil
 }
 
+// pdfaOutput rewrites the document as PDF/A-2b. Form fields that leave their
+// look to the viewer get an appearance first, which PDF/A requires.
+func (w *DocumentWorker) pdfaOutput(ctx context.Context, pdf []byte, msg contracts.JobMessage) (output, error) {
+	in := pdf
+	if fixed, err := qpdf.GenerateAppearances(ctx, pdf); err == nil {
+		in = fixed
+	} else if ctx.Err() != nil {
+		return output{}, ctx.Err()
+	} else {
+		w.log.Warn("pdfa: appearances not generated", "job_id", msg.JobID, "error", err)
+	}
+	data, err := pdfa.Convert(ctx, in, time.Now())
+	if err != nil {
+		return output{}, err
+	}
+	return output{data: data, name: stem(msg.SourceName) + "-pdfa.pdf", mime: "application/pdf"}, nil
+}
+
+// openPages opens the PDFs as one document and lists its pages.
+func openPages(ctx context.Context, pdfs [][]byte, password string) ([]byte, bool, []document.Page, error) {
+	pdf, changed, err := document.Open(ctx, pdfs, password, contracts.MaxDocumentPages)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	pages, err := document.Inspect(ctx, pdf)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	return pdf, changed, pages, nil
+}
+
+// damaged reports whether opening failed on the file's structure, which
+// rebuilding it may fix, rather than on a password, the page limit or time.
+func damaged(err error) bool {
+	return !(errors.Is(err, document.ErrEncrypted) || errors.Is(err, document.ErrWrongPassword) ||
+		errors.Is(err, document.ErrTooManyPages) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled))
+}
+
+// repair rebuilds each uploaded PDF through qpdf, decrypting it with
+// password when one is given. A file qpdf cannot rebuild stays as it was,
+// so opening it reports the real trouble (a missing password, say). ok
+// reports whether any file was rebuilt.
+func (w *DocumentWorker) repair(ctx context.Context, jobID string, inputs []contracts.Input, pdfs [][]byte, password string) (out [][]byte, ok bool) {
+	out = make([][]byte, len(pdfs))
+	for i, pdf := range pdfs {
+		out[i] = pdf
+		if kind, ext, _ := contracts.InputMime(inputs[i].Mime); kind != contracts.KindDocument || ext != ".pdf" {
+			continue
+		}
+		fixed, err := qpdf.Repair(ctx, pdf, password)
+		if err != nil {
+			// qpdf gives up on a file with no trailer at all; pdfcpu may
+			// still find its objects.
+			var rerr error
+			if fixed, rerr = document.Rewrite(ctx, pdf, password); rerr != nil {
+				w.log.Warn("repair failed", "job_id", jobID, "file", i+1, "qpdf", err, "pdfcpu", rerr)
+				continue
+			}
+			w.log.Info("repaired with pdfcpu", "job_id", jobID, "file", i+1, "qpdf", err)
+		}
+		out[i], ok = fixed, true
+	}
+	if ok {
+		w.log.Info("repaired", "job_id", jobID, "files", len(pdfs))
+	}
+	return out, ok
+}
+
 // readFailure marks errors that come from the file being unreadable, keeping
 // the more specific encrypted and page-limit causes as they are.
 func readFailure(err error) error {
@@ -704,6 +820,8 @@ func (w *DocumentWorker) export(ctx context.Context, pdf []byte, msg contracts.J
 		out = output{data: data, name: stem(msg.SourceName) + "-protected.pdf", mime: "application/pdf"}
 	case contracts.DocWord:
 		out, err = w.wordOutput(ctx, pdf, msg)
+	case contracts.DocPDFA:
+		out, err = w.pdfaOutput(ctx, pdf, msg)
 	default:
 		err = fmt.Errorf("unknown export %q", msg.DocStep.Op)
 	}

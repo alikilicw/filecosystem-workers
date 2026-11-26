@@ -1,6 +1,7 @@
 // Package office converts office documents (Word, Excel, PowerPoint and their
-// OpenDocument kin) to PDF. The conversion itself is LibreOffice's, run by a
-// Gotenberg container next to the worker; this package is its HTTP client.
+// OpenDocument kin) and web pages to PDF. The conversion itself is
+// LibreOffice's, or Chromium's for a web page, run by a Gotenberg container
+// next to the worker; this package is its HTTP client.
 // LibreOffice stays out of the worker's process and image, so a document that
 // hangs or crashes it takes down a container Gotenberg restarts, not a job
 // consumer.
@@ -30,21 +31,24 @@ const maxPDFBytes = 256 << 20
 
 // Client converts through one Gotenberg instance.
 type Client struct {
-	endpoint string
-	http     *http.Client
+	base string
+	http *http.Client
 }
 
 // New returns a client for the Gotenberg at baseURL. timeout bounds one
 // conversion, on top of the job's own deadline.
 func New(baseURL string, timeout time.Duration) *Client {
 	return &Client{
-		endpoint: strings.TrimRight(baseURL, "/") + "/forms/libreoffice/convert",
-		http:     &http.Client{Timeout: timeout},
+		base: strings.TrimRight(baseURL, "/"),
+		http: &http.Client{Timeout: timeout},
 	}
 }
 
 // Convert turns one document into a PDF. ext is the document's extension
-// with its dot (".docx"): LibreOffice picks its import filter by it.
+// with its dot (".docx"): LibreOffice picks its import filter by it. An
+// ".html" file is printed by Chromium instead, on A4 with its backgrounds.
+// Chromium is set up (in the compose file) to load nothing but the uploaded
+// file and to run no scripts, so a page cannot reach out of the container.
 func (c *Client) Convert(ctx context.Context, ext string, data []byte) ([]byte, error) {
 	if !strings.HasPrefix(ext, ".") || strings.ContainsAny(ext, `/\"`) {
 		return nil, fmt.Errorf("office: bad extension %q", ext)
@@ -53,10 +57,29 @@ func (c *Client) Convert(ctx context.Context, ext string, data []byte) ([]byte, 
 		data = prepareXLSX(data)
 	}
 
+	endpoint, filename := c.base+"/forms/libreoffice/convert", "document"+ext
+	fields := map[string]string{}
+	if ext == ".html" {
+		// Gotenberg prints the file named index.html.
+		endpoint, filename = c.base+"/forms/chromium/convert/html", "index.html"
+		fields = map[string]string{
+			"paperWidth":      "8.27",
+			"paperHeight":     "11.69",
+			"printBackground": "true",
+			// A page that sets its own print size (@page) gets it.
+			"preferCssPageSize": "true",
+		}
+	}
+
 	var body bytes.Buffer
 	form := multipart.NewWriter(&body)
+	for k, v := range fields {
+		if err := form.WriteField(k, v); err != nil {
+			return nil, err
+		}
+	}
 	header := textproto.MIMEHeader{}
-	header.Set("Content-Disposition", `form-data; name="files"; filename="document`+ext+`"`)
+	header.Set("Content-Disposition", `form-data; name="files"; filename="`+filename+`"`)
 	header.Set("Content-Type", "application/octet-stream")
 	part, err := form.CreatePart(header)
 	if err != nil {
@@ -69,7 +92,7 @@ func (c *Client) Convert(ctx context.Context, ext string, data []byte) ([]byte, 
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, &body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &body)
 	if err != nil {
 		return nil, err
 	}
