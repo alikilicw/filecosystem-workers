@@ -18,6 +18,7 @@ import (
 	"github.com/alikilicw/filecosystem-workers/internal/processor/office"
 	"github.com/alikilicw/filecosystem-workers/internal/processor/pdfcompress"
 	"github.com/alikilicw/filecosystem-workers/internal/processor/pdfrender"
+	"github.com/alikilicw/filecosystem-workers/internal/processor/word"
 	"github.com/alikilicw/filecosystem-workers/internal/queue"
 	"github.com/alikilicw/filecosystem-workers/internal/storage"
 )
@@ -38,6 +39,9 @@ type DocumentWorker struct {
 	// office converts office documents to PDF; nil when no converter is
 	// configured, and then such a file fails.
 	office *office.Client
+	// word turns PDFs into Word files; nil when no service is configured,
+	// and then a word step fails.
+	word *word.Client
 }
 
 func NewDocumentWorker(
@@ -47,12 +51,14 @@ func NewDocumentWorker(
 	maxSource int64,
 	timeout time.Duration,
 	converter *office.Client,
+	toWord *word.Client,
 ) *DocumentWorker {
 	return &DocumentWorker{
 		jobIO:     jobIO{storage: store, broker: broker, log: log},
 		maxSource: maxSource,
 		timeout:   timeout,
 		office:    converter,
+		word:      toWord,
 	}
 }
 
@@ -116,6 +122,8 @@ func failureCode(err error) string {
 		return contracts.FailUnreadable
 	case errors.Is(err, ocr.ErrNothingToRead):
 		return contracts.FailNothingToRead
+	case errors.Is(err, word.ErrConvert):
+		return contracts.FailWord
 	}
 	return ""
 }
@@ -694,6 +702,8 @@ func (w *DocumentWorker) export(ctx context.Context, pdf []byte, msg contracts.J
 		var data []byte
 		data, err = document.Protect(ctx, pdf, msg.DocStep.Password)
 		out = output{data: data, name: stem(msg.SourceName) + "-protected.pdf", mime: "application/pdf"}
+	case contracts.DocWord:
+		out, err = w.wordOutput(ctx, pdf, msg)
 	default:
 		err = fmt.Errorf("unknown export %q", msg.DocStep.Op)
 	}
@@ -821,4 +831,23 @@ func imagesOutput(ctx context.Context, pdf []byte, msg contracts.JobMessage) (ou
 		}
 	}
 	return out, nil
+}
+
+// wordOutput turns the document into a .docx through the docx service.
+func (w *DocumentWorker) wordOutput(ctx context.Context, pdf []byte, msg contracts.JobMessage) (output, error) {
+	if w.word == nil {
+		return output{}, errors.New("no docx service is configured (DOCX_URL)")
+	}
+	if len(msg.Pages) > contracts.MaxWordPages {
+		return output{}, fmt.Errorf("%w: %d pages, at most %d", word.ErrConvert, len(msg.Pages), contracts.MaxWordPages)
+	}
+	res, err := w.word.Convert(ctx, pdf)
+	if err != nil {
+		return output{}, err
+	}
+	if res.Skipped > 0 {
+		// Left out of the file: worth knowing how often it happens.
+		w.log.Warn("word: pages left out", "job_id", msg.JobID, "pages", res.Pages, "skipped", res.Skipped)
+	}
+	return output{data: res.Docx, name: stem(msg.SourceName) + ".docx", mime: word.Mime}, nil
 }

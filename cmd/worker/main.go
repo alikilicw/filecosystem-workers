@@ -15,6 +15,7 @@ import (
 	"github.com/alikilicw/filecosystem-workers/internal/processor/document"
 	imageproc "github.com/alikilicw/filecosystem-workers/internal/processor/image"
 	"github.com/alikilicw/filecosystem-workers/internal/processor/office"
+	"github.com/alikilicw/filecosystem-workers/internal/processor/word"
 	"github.com/alikilicw/filecosystem-workers/internal/queue"
 	"github.com/alikilicw/filecosystem-workers/internal/storage"
 	"github.com/alikilicw/filecosystem-workers/internal/worker"
@@ -68,7 +69,13 @@ func run(log *slog.Logger) error {
 	if err := document.InstallFonts(ctx, cfg.FontDir, os.TempDir()); err != nil {
 		log.Warn("no font for page numbers and watermarks", "dir", cfg.FontDir, "error", err)
 	}
-	documentWorker := worker.NewDocumentWorker(store, broker, log, cfg.MaxSourceBytes, cfg.JobTimeout, converter)
+	var toWord *word.Client
+	if cfg.DocxURL != "" {
+		toWord = word.New(cfg.DocxURL, cfg.WordTimeout)
+	} else {
+		log.Warn("DOCX_URL is not set: PDFs cannot be turned into Word files")
+	}
+	documentWorker := worker.NewDocumentWorker(store, broker, log, cfg.MaxSourceBytes, cfg.JobTimeout, converter, toWord)
 	broker.RegisterConsumer(contracts.QueueDocumentJobs, cfg.DocumentConcurrency, cfg.DocumentConcurrency, documentWorker.Handle)
 
 	if err := broker.Start(ctx); err != nil {
