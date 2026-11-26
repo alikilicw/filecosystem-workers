@@ -77,6 +77,9 @@ func run(log *slog.Logger) error {
 	}
 	documentWorker := worker.NewDocumentWorker(store, broker, log, cfg.MaxSourceBytes, cfg.JobTimeout, converter, toWord)
 	broker.RegisterConsumer(contracts.QueueDocumentJobs, cfg.DocumentConcurrency, cfg.DocumentConcurrency, documentWorker.Handle)
+	// Audio runs ffmpeg as a child process, one per job.
+	audioWorker := worker.NewAudioWorker(store, broker, log, cfg.MaxSourceBytes, cfg.JobTimeout)
+	broker.RegisterConsumer(contracts.QueueAudioJobs, cfg.AudioConcurrency, cfg.AudioConcurrency, audioWorker.Handle)
 
 	if err := broker.Start(ctx); err != nil {
 		return err
@@ -97,7 +100,8 @@ func run(log *slog.Logger) error {
 	log.Info("worker ready",
 		"concurrency", cfg.Concurrency,
 		"document_concurrency", cfg.DocumentConcurrency,
-		"queues", []string{contracts.QueueImageJobs, contracts.QueueDocumentJobs},
+		"audio_concurrency", cfg.AudioConcurrency,
+		"queues", []string{contracts.QueueImageJobs, contracts.QueueDocumentJobs, contracts.QueueAudioJobs},
 		"env", cfg.Env,
 	)
 	<-ctx.Done()

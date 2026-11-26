@@ -14,10 +14,12 @@ const (
 
 	QueueImageJobs    = "image.jobs"
 	QueueDocumentJobs = "document.jobs"
+	QueueAudioJobs    = "audio.jobs"
 	QueueJobResults   = "job.results"
 
 	RoutingKeyImage     = "job.image"
 	RoutingKeyDocument  = "job.document"
+	RoutingKeyAudio     = "job.audio"
 	RoutingKeyJobResult = "job.result"
 )
 
@@ -29,12 +31,14 @@ func RoutingKey(kind Kind) string {
 		return RoutingKeyImage
 	case KindDocument:
 		return RoutingKeyDocument
+	case KindAudio:
+		return RoutingKeyAudio
 	}
 	return ""
 }
 
-// Kind is the file family a job belongs to. Image and document are
-// implemented; the others are reserved so the routing scheme does not have to
+// Kind is the file family a job belongs to. Image, document and audio are
+// implemented; video is reserved so the routing scheme does not have to
 // change later.
 type Kind string
 
@@ -78,6 +82,28 @@ var inputMimes = map[string]inputMime{
 	"image/heif": {KindImage, ".heif"},
 
 	"application/pdf": {KindDocument, ".pdf"},
+
+	// Audio. Browsers and systems disagree on the names, so the common
+	// aliases are all here; ffmpeg reads the bytes, not the name.
+	"audio/mpeg":     {KindAudio, ".mp3"},
+	"audio/mp3":      {KindAudio, ".mp3"},
+	"audio/wav":      {KindAudio, ".wav"},
+	"audio/x-wav":    {KindAudio, ".wav"},
+	"audio/wave":     {KindAudio, ".wav"},
+	"audio/vnd.wave": {KindAudio, ".wav"},
+	"audio/mp4":      {KindAudio, ".m4a"},
+	"audio/x-m4a":    {KindAudio, ".m4a"},
+	"audio/m4a":      {KindAudio, ".m4a"},
+	"audio/aac":      {KindAudio, ".aac"},
+	"audio/x-aac":    {KindAudio, ".aac"},
+	"audio/ogg":      {KindAudio, ".ogg"},
+	"audio/opus":     {KindAudio, ".opus"},
+	"audio/flac":     {KindAudio, ".flac"},
+	"audio/x-flac":   {KindAudio, ".flac"},
+	"audio/webm":     {KindAudio, ".webm"},
+	"audio/aiff":     {KindAudio, ".aiff"},
+	"audio/x-aiff":   {KindAudio, ".aiff"},
+	"audio/x-ms-wma": {KindAudio, ".wma"},
 }
 
 // officeMimes are the office documents a worker converts to PDF before
@@ -549,6 +575,198 @@ const (
 	FailPDFA = "pdfa_failed"
 )
 
+// ---------- Audio -----------------------------------------------------------
+
+// Audio formats the workers can write.
+const (
+	AudioMP3  = "mp3"
+	AudioWAV  = "wav"
+	AudioM4A  = "m4a"
+	AudioOGG  = "ogg"
+	AudioOpus = "opus"
+	AudioFLAC = "flac"
+)
+
+// AudioFormats are the formats an audio version can be written in.
+var AudioFormats = []string{AudioMP3, AudioWAV, AudioM4A, AudioOGG, AudioOpus, AudioFLAC}
+
+// AudioFormatInfo resolves an audio format to its extension and MIME type. It
+// reports false for formats the workers cannot write.
+func AudioFormatInfo(format string) (ext, mime string, ok bool) {
+	switch CanonicalAudioFormat(format) {
+	case AudioMP3:
+		return ".mp3", "audio/mpeg", true
+	case AudioWAV:
+		return ".wav", "audio/wav", true
+	case AudioM4A:
+		return ".m4a", "audio/mp4", true
+	case AudioOGG:
+		return ".ogg", "audio/ogg", true
+	case AudioOpus:
+		return ".opus", "audio/ogg", true
+	case AudioFLAC:
+		return ".flac", "audio/flac", true
+	}
+	return "", "", false
+}
+
+// CanonicalAudioFormat folds an alias ("aac") to its name, or returns "" for
+// a format no worker can write.
+func CanonicalAudioFormat(format string) string {
+	f := strings.ToLower(strings.TrimSpace(format))
+	if f == "aac" {
+		return AudioM4A
+	}
+	for _, known := range AudioFormats {
+		if f == known {
+			return f
+		}
+	}
+	return ""
+}
+
+// AudioLossless reports whether a format keeps every sample as it is, and so
+// has no bitrate to choose.
+func AudioLossless(format string) bool {
+	return format == AudioWAV || format == AudioFLAC
+}
+
+// AudioBitrates are the bitrates, in kbit/s, a lossy version can be written
+// at. Not every format takes all of them: see AudioBitrateOK.
+var AudioBitrates = []int{32, 48, 64, 96, 128, 160, 192, 256, 320}
+
+// AudioBitrateOK reports whether a format can be written at a bitrate: 0 for
+// a lossless one, one of AudioBitrates for a lossy one. Vorbis needs 64
+// kbit/s or more; Opus tops out at 256.
+func AudioBitrateOK(format string, kbps int) bool {
+	if AudioLossless(format) {
+		return kbps == 0
+	}
+	if !containsInt(AudioBitrates, kbps) {
+		return false
+	}
+	switch format {
+	case AudioOGG:
+		return kbps >= 64
+	case AudioOpus:
+		return kbps <= 256
+	}
+	return true
+}
+
+// NearestAudioBitrate is the allowed bitrate closest to kbps for a lossy
+// format, used to carry a measured bitrate over to a new encode.
+func NearestAudioBitrate(format string, kbps int) int {
+	best := 0
+	for _, b := range AudioBitrates {
+		if !AudioBitrateOK(format, b) {
+			continue
+		}
+		if best == 0 || abs(b-kbps) < abs(best-kbps) {
+			best = b
+		}
+	}
+	return best
+}
+
+// DefaultAudioBitrate is what a lossy format is written at when nothing else
+// says otherwise.
+func DefaultAudioBitrate(format string) int {
+	switch {
+	case AudioLossless(format):
+		return 0
+	case format == AudioOpus:
+		return 128
+	}
+	return 192
+}
+
+// AudioSampleRates are the sample rates a version may be resampled to. Opus
+// always runs at 48 kHz, so it ignores the setting.
+var AudioSampleRates = []int{22050, 32000, 44100, 48000}
+
+// AudioEncode is how an audio version is written. The source job reads it off
+// the original, in a format the workers can write (an AIFF reads as WAV, a
+// WMA as MP3), and every later version inherits its parent's unless the user
+// changes it.
+type AudioEncode struct {
+	Format string `json:"format" bson:"format"`
+	// Bitrate is in kbit/s, one of AudioBitrates; 0 for a lossless format.
+	Bitrate int `json:"bitrate,omitempty" bson:"bitrate,omitempty"`
+	// SampleRate resamples to one of AudioSampleRates; 0 keeps the input's.
+	SampleRate int `json:"sample_rate,omitempty" bson:"sample_rate,omitempty"`
+	// Channels is 1 (mono) or 2 (stereo); 0 keeps the input's.
+	Channels int `json:"channels,omitempty" bson:"channels,omitempty"`
+}
+
+// AudioInfo is what a worker measured about an audio version.
+type AudioInfo struct {
+	DurationMs int64  `json:"duration_ms" bson:"duration_ms"`
+	SampleRate int    `json:"sample_rate" bson:"sample_rate"`
+	Channels   int    `json:"channels" bson:"channels"`
+	Codec      string `json:"codec" bson:"codec"`
+	// Bitrate is the file's average, in kbit/s.
+	Bitrate int `json:"bitrate,omitempty" bson:"bitrate,omitempty"`
+	// Peaks is the waveform: AudioPeaks values between 0 and 255, each the
+	// loudest sample of an equal slice of the duration.
+	Peaks []int `json:"peaks,omitempty" bson:"peaks,omitempty"`
+}
+
+// AudioPeaks is how many points a waveform has.
+const AudioPeaks = 1200
+
+// Audio limits. A version is at most MaxAudioDurationMs long, and a trim
+// keeps (or leaves) at least MinAudioClipMs of it.
+const (
+	MaxAudioDurationMs = 2 * 60 * 60 * 1000
+	MinAudioClipMs     = 100
+)
+
+// AudioStepOp is one audio edit.
+type AudioStepOp string
+
+const (
+	// AudioTrim keeps a part of the audio, or cuts it out.
+	AudioTrim AudioStepOp = "trim"
+)
+
+// Trim modes.
+const (
+	TrimKeep   = "keep"
+	TrimRemove = "remove"
+)
+
+// AudioStep is one edit, in the timeline of the version it is applied to.
+// Which fields apply depends on Op:
+//
+//	trim  StartMs, EndMs: the part, end exclusive; Mode TrimKeep keeps only
+//	      it, TrimRemove cuts it out and joins what is left
+type AudioStep struct {
+	Op      AudioStepOp `json:"op" bson:"op"`
+	StartMs int64       `json:"start_ms" bson:"start_ms"`
+	EndMs   int64       `json:"end_ms" bson:"end_ms"`
+	Mode    string      `json:"mode,omitempty" bson:"mode,omitempty"`
+}
+
+// FailTooLong means an audio file is longer than MaxAudioDurationMs.
+const FailTooLong = "too_long"
+
+func containsInt(list []int, v int) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+func abs(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
 // Input is one stored file a job reads besides InputKey. A document may be
 // opened from images as well as PDFs: each image becomes a page.
 type Input struct {
@@ -594,6 +812,13 @@ type JobMessage struct {
 	Repair bool `json:"repair,omitempty"`
 	// Pages are the parent version's pages, for an OpEdit document job.
 	Pages []PageInfo `json:"pages,omitempty"`
+	// AudioSteps are every step from the original to the version an OpEdit
+	// audio job makes, oldest first, this version's own last. An audio job
+	// always starts from the original (InputKey), so a version is decoded
+	// and encoded once however long its chain is.
+	AudioSteps []AudioStep `json:"audio_steps,omitempty"`
+	// AudioEncode is how an OpEdit audio job writes its result.
+	AudioEncode *AudioEncode `json:"audio_encode,omitempty"`
 	// OutputPrefix is where the job stores what it makes, ending in "/".
 	OutputPrefix string    `json:"output_prefix"`
 	CreatedAt    time.Time `json:"created_at"`
@@ -620,7 +845,11 @@ type JobResult struct {
 	Encode *Encode `json:"encode,omitempty"`
 	// Pages are a document version's pages.
 	Pages []PageInfo `json:"pages,omitempty"`
-	Error string     `json:"error,omitempty"`
+	// Audio is what an audio version measured, and AudioEncode how it was
+	// written: for OpSource, what was read off the original.
+	Audio       *AudioInfo   `json:"audio,omitempty"`
+	AudioEncode *AudioEncode `json:"audio_encode,omitempty"`
+	Error       string       `json:"error,omitempty"`
 	// Code says why a job failed, when it is something the user can act on;
 	// empty for anything else.
 	Code       string    `json:"code,omitempty"`

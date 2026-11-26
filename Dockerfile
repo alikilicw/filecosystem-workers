@@ -1,11 +1,12 @@
 # libvips is a C library, so both stages need it: headers to compile against
 # and the shared library to run. Tesseract reads scanned pages for OCR; the
 # builder has it too, so the tests can run there. qpdf repairs damaged PDFs
-# and flattens forms.
+# and flattens forms. ffmpeg decodes, edits and encodes audio; the builder has
+# it too, for the tests.
 FROM golang:1.26-bookworm AS builder
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libvips-dev fonts-dejavu-core tesseract-ocr tesseract-ocr-eng tesseract-ocr-tur qpdf \
+    && apt-get install -y --no-install-recommends libvips-dev fonts-dejavu-core tesseract-ocr tesseract-ocr-eng tesseract-ocr-tur qpdf ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
@@ -19,7 +20,7 @@ RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/worker ./cmd/worke
 FROM debian:bookworm-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libvips42 ca-certificates wget fonts-dejavu-core tesseract-ocr tesseract-ocr-eng tesseract-ocr-tur qpdf \
+    && apt-get install -y --no-install-recommends libvips42 ca-certificates wget fonts-dejavu-core tesseract-ocr tesseract-ocr-eng tesseract-ocr-tur qpdf ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --create-home filecosystem
 

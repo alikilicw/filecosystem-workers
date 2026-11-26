@@ -14,6 +14,8 @@ type Config struct {
 	// DocumentConcurrency is how many document jobs run at once, on top of
 	// the image jobs.
 	DocumentConcurrency int
+	// AudioConcurrency is how many audio jobs run at once, on top of both.
+	AudioConcurrency int
 	MaxSourceBytes      int64
 	JobTimeout          time.Duration
 	ShutdownTimeout     time.Duration
@@ -48,6 +50,7 @@ func Load() (Config, error) {
 		Env:                 env("APP_ENV", "development"),
 		Concurrency:         envInt("WORKER_CONCURRENCY", defaultConcurrency()),
 		DocumentConcurrency: envInt("DOCUMENT_CONCURRENCY", 2),
+		AudioConcurrency:    envInt("AUDIO_CONCURRENCY", 2),
 		MaxSourceBytes:      envInt64("MAX_SOURCE_BYTES", 50<<20),
 		JobTimeout:          envDuration("JOB_TIMEOUT", 10*time.Minute),
 		ShutdownTimeout:     envDuration("SHUTDOWN_TIMEOUT", 30*time.Second),
@@ -84,6 +87,9 @@ func Load() (Config, error) {
 	}
 	if cfg.DocumentConcurrency < 1 {
 		cfg.DocumentConcurrency = 1
+	}
+	if cfg.AudioConcurrency < 1 {
+		cfg.AudioConcurrency = 1
 	}
 	return cfg, nil
 }
