@@ -728,6 +728,83 @@ type AudioStepOp string
 const (
 	// AudioTrim keeps a part of the audio, or cuts it out.
 	AudioTrim AudioStepOp = "trim"
+	// AudioVolume makes the audio louder or quieter.
+	AudioVolume AudioStepOp = "volume"
+	// AudioFade fades the audio in from silence, out to it, or both.
+	AudioFade AudioStepOp = "fade"
+	// AudioSpeed plays the audio faster or slower.
+	AudioSpeed AudioStepOp = "speed"
+	// AudioPitch moves the audio up or down in key, at the same speed.
+	AudioPitch AudioStepOp = "pitch"
+	// AudioDenoise turns steady background noise down.
+	AudioDenoise AudioStepOp = "denoise"
+	// AudioSilence cuts the pauses out.
+	AudioSilence AudioStepOp = "silence"
+	// AudioJoin adds other audio files after this one.
+	AudioJoin AudioStepOp = "join"
+)
+
+// Speed modes.
+const (
+	// SpeedTempo changes the speed and keeps the pitch: speech at 1.5x.
+	SpeedTempo = "tempo"
+	// SpeedRate changes both, as a record played at the wrong speed does.
+	SpeedRate = "rate"
+)
+
+// Denoise strengths.
+const (
+	DenoiseLight  = "light"
+	DenoiseMedium = "medium"
+	DenoiseStrong = "strong"
+)
+
+// Speed, pitch, silence and join limits.
+const (
+	// MinAudioSpeed and MaxAudioSpeed bound a speed factor.
+	MinAudioSpeed = 0.5
+	MaxAudioSpeed = 2.0
+	// MaxAudioSemitones is the most a pitch step moves the key, either way.
+	MaxAudioSemitones = 12
+	// MinSilenceDb and MaxSilenceDb bound the level under which a silence
+	// step hears silence; DefaultSilenceDb suits a recording made in a room.
+	MinSilenceDb     = -70
+	MaxSilenceDb     = -20
+	DefaultSilenceDb = -45
+	// MinSilenceMs and MaxSilenceMs bound how long a pause must be to be
+	// cut; MaxSilenceKeepMs is the most of each pause that is kept.
+	MinSilenceMs     = 200
+	MaxSilenceMs     = 10_000
+	MaxSilenceKeepMs = 2_000
+	// MaxAudioJoinFiles is how many files one join step adds.
+	MaxAudioJoinFiles = 10
+	// MaxAudioCrossfadeMs is the longest a join's crossfade can be.
+	MaxAudioCrossfadeMs = 10_000
+)
+
+// Volume modes.
+const (
+	// VolumeGain changes the level by GainDb.
+	VolumeGain = "gain"
+	// VolumeNormalize brings the loudness to TargetLufs. The worker measures
+	// the audio and fills in GainDb, the gain that takes it there.
+	VolumeNormalize = "normalize"
+)
+
+// Volume and fade limits.
+const (
+	// MaxAudioGainDb is the most a gain step changes the level, either way.
+	MaxAudioGainDb = 20
+	// MaxNormalizeGainDb is the most normalizing raises the level: past it a
+	// recording is mostly noise, and the noise is what would get loud.
+	MaxNormalizeGainDb = 30
+	// MinAudioLufs and MaxAudioLufs bound a normalize target.
+	MinAudioLufs = -30
+	MaxAudioLufs = -5
+	// DefaultAudioLufs is the target streaming services play music at.
+	DefaultAudioLufs = -14
+	// MaxAudioFadeMs is the longest a fade in or out can be.
+	MaxAudioFadeMs = 60_000
 )
 
 // Trim modes.
@@ -739,14 +816,51 @@ const (
 // AudioStep is one edit, in the timeline of the version it is applied to.
 // Which fields apply depends on Op:
 //
-//	trim  StartMs, EndMs: the part, end exclusive; Mode TrimKeep keeps only
-//	      it, TrimRemove cuts it out and joins what is left
+//	trim    StartMs, EndMs: the part, end exclusive; Mode TrimKeep keeps
+//	        only it, TrimRemove cuts it out and joins what is left
+//	volume  Mode VolumeGain: GainDb. Mode VolumeNormalize: TargetLufs, and
+//	        once Measured, the GainDb that reaches it
+//	fade    FadeInMs from the start; FadeOutMs to the end, which starts at
+//	        StartMs (the length less FadeOutMs)
+//	speed   Factor, between MinAudioSpeed and MaxAudioSpeed; Mode SpeedTempo
+//	        keeps the pitch, SpeedRate moves it with the speed
+//	pitch   Semitones, up or down, at the same speed
+//	denoise Mode: DenoiseLight, DenoiseMedium or DenoiseStrong
+//	silence ThresholdDb: what is quieter is silence. MinSilenceMs: a pause
+//	        that long or longer is cut, down to KeepMs of it
+//	join    Files: the uploads added after the audio, in order, each one
+//	        CrossfadeMs into the one before it (0 joins them end to end).
+//	        A job reads them from its message's Inputs: every join step's
+//	        files of the chain, in chain order
 type AudioStep struct {
 	Op      AudioStepOp `json:"op" bson:"op"`
 	StartMs int64       `json:"start_ms" bson:"start_ms"`
 	EndMs   int64       `json:"end_ms" bson:"end_ms"`
 	Mode    string      `json:"mode,omitempty" bson:"mode,omitempty"`
+
+	GainDb     float64 `json:"gain_db,omitempty" bson:"gain_db,omitempty"`
+	TargetLufs float64 `json:"target_lufs,omitempty" bson:"target_lufs,omitempty"`
+	// Measured is set by the worker on a normalize step once GainDb is the
+	// measured gain, so a later version of the chain does not measure again.
+	Measured bool `json:"measured,omitempty" bson:"measured,omitempty"`
+
+	FadeInMs  int64 `json:"fade_in_ms,omitempty" bson:"fade_in_ms,omitempty"`
+	FadeOutMs int64 `json:"fade_out_ms,omitempty" bson:"fade_out_ms,omitempty"`
+
+	Factor    float64 `json:"factor,omitempty" bson:"factor,omitempty"`
+	Semitones int     `json:"semitones,omitempty" bson:"semitones,omitempty"`
+
+	ThresholdDb  float64 `json:"threshold_db,omitempty" bson:"threshold_db,omitempty"`
+	MinSilenceMs int64   `json:"min_silence_ms,omitempty" bson:"min_silence_ms,omitempty"`
+	KeepMs       int64   `json:"keep_ms,omitempty" bson:"keep_ms,omitempty"`
+
+	Files       []string `json:"files,omitempty" bson:"files,omitempty"`
+	CrossfadeMs int64    `json:"crossfade_ms,omitempty" bson:"crossfade_ms,omitempty"`
 }
+
+// FailSilent means an edit left no sound at all: a silence step that found
+// nothing but silence.
+const FailSilent = "all_silent"
 
 // FailTooLong means an audio file is longer than MaxAudioDurationMs.
 const FailTooLong = "too_long"
@@ -849,7 +963,10 @@ type JobResult struct {
 	// written: for OpSource, what was read off the original.
 	Audio       *AudioInfo   `json:"audio,omitempty"`
 	AudioEncode *AudioEncode `json:"audio_encode,omitempty"`
-	Error       string       `json:"error,omitempty"`
+	// AudioStep is the last step of the chain as the worker applied it: a
+	// normalize step with its measured gain.
+	AudioStep *AudioStep `json:"audio_step,omitempty"`
+	Error     string     `json:"error,omitempty"`
 	// Code says why a job failed, when it is something the user can act on;
 	// empty for anything else.
 	Code       string    `json:"code,omitempty"`

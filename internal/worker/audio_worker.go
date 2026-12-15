@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,6 +21,9 @@ import (
 
 // errTooLong means an audio file is over the length limit.
 var errTooLong = errors.New("audio is too long")
+
+// errSilent means a version came out with no sound left in it.
+var errSilent = errors.New("nothing but silence is left")
 
 // AudioWorker opens and edits audio files with ffmpeg. Unlike an image, an
 // audio version keeps no intermediate of its own: every version is made
@@ -66,6 +70,8 @@ func (w *AudioWorker) Handle(ctx context.Context, body []byte) error {
 		switch {
 		case errors.Is(err, errTooLong):
 			code = contracts.FailTooLong
+		case errors.Is(err, errSilent):
+			code = contracts.FailSilent
 		case errors.Is(err, audio.ErrUnreadable):
 			code = contracts.FailUnreadable
 		}
@@ -164,6 +170,31 @@ func (w *AudioWorker) source(ctx context.Context, msg contracts.JobMessage, dir,
 	}, nil
 }
 
+// joined downloads the files the chain's join steps add, in order, each
+// held to the same limits as the original.
+func (w *AudioWorker) joined(ctx context.Context, msg contracts.JobMessage, dir string) ([]audio.Joined, error) {
+	out := make([]audio.Joined, 0, len(msg.Inputs))
+	for i, input := range msg.Inputs {
+		data, err := w.download(ctx, input.Key, w.maxSource)
+		if err != nil {
+			return nil, err
+		}
+		path := filepath.Join(dir, fmt.Sprintf("join%d%s", i, inputExt(input.Name, input.Mime)))
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			return nil, err
+		}
+		probe, err := audio.ProbeFile(ctx, path)
+		if err != nil {
+			return nil, err
+		}
+		if probe.DurationMs > contracts.MaxAudioDurationMs {
+			return nil, fmt.Errorf("%w: %s is %d ms", errTooLong, input.Name, probe.DurationMs)
+		}
+		out = append(out, audio.Joined{Path: path, Probe: probe})
+	}
+	return out, nil
+}
+
 // edit writes a version from the original with every step of the chain.
 func (w *AudioWorker) edit(ctx context.Context, msg contracts.JobMessage, dir, in string, source audio.Probe) (contracts.JobResult, error) {
 	if msg.AudioEncode == nil {
@@ -186,20 +217,45 @@ func (w *AudioWorker) edit(ctx context.Context, msg contracts.JobMessage, dir, i
 	if enc.Format == contracts.AudioMP3 && enc.SampleRate == 0 && source.SampleRate > 0 && source.SampleRate < 32000 && kbps > 160 {
 		render.SampleRate = 44100
 	}
-	if err := audio.Render(ctx, in, out, msg.AudioSteps, render, source.HighDepth); err != nil {
+	joined, err := w.joined(ctx, msg, dir)
+	if err != nil {
+		return contracts.JobResult{}, err
+	}
+	src := audio.Source{Path: in, Probe: source, Joined: joined}
+	steps, measured, err := measureSteps(ctx, src, msg.AudioSteps)
+	if err != nil {
+		return contracts.JobResult{}, err
+	}
+	if err := audio.Render(ctx, src, out, steps, render, source.HighDepth); err != nil {
 		return contracts.JobResult{}, err
 	}
 	data, err := os.ReadFile(out)
 	if err != nil {
 		return contracts.JobResult{}, err
 	}
+	// Cutting the pauses out of a file that is all pause leaves an empty
+	// one, which reads as unreadable: it is said as what it is.
+	silenced := slices.ContainsFunc(steps, func(s contracts.AudioStep) bool { return s.Op == contracts.AudioSilence })
 	probe, err := audio.ProbeFile(ctx, out)
 	if err != nil {
+		if silenced && errors.Is(err, audio.ErrUnreadable) {
+			return contracts.JobResult{}, errSilent
+		}
 		return contracts.JobResult{}, err
 	}
 	peaks, ms, err := audio.Peaks(ctx, out)
 	if err != nil {
+		if silenced && errors.Is(err, audio.ErrUnreadable) {
+			return contracts.JobResult{}, errSilent
+		}
 		return contracts.JobResult{}, err
+	}
+	if silenced && ms < contracts.MinAudioClipMs {
+		return contracts.JobResult{}, errSilent
+	}
+	// A join or a slow down can make a version longer than its original.
+	if ms > contracts.MaxAudioDurationMs {
+		return contracts.JobResult{}, fmt.Errorf("%w: %d ms", errTooLong, ms)
 	}
 
 	// A conversion keeps the name, as a file manager's "save as" would; a
@@ -227,8 +283,33 @@ func (w *AudioWorker) edit(ctx context.Context, msg contracts.JobMessage, dir, i
 		PreviewKey:      previewKey,
 		Audio:           info(probe, ms, peaks),
 		AudioEncode:     &enc,
+		AudioStep:       measured,
 		FinishedAt:      time.Now().UTC(),
 	}, nil
+}
+
+// measureSteps fills in the gain of every normalize step not measured yet,
+// each on the audio as the steps before it leave it. Only the newest step
+// can be one: the API stores a step measured when its job succeeds. That
+// step comes back as measured, for the API to keep.
+func measureSteps(ctx context.Context, src audio.Source, steps []contracts.AudioStep) ([]contracts.AudioStep, *contracts.AudioStep, error) {
+	steps = slices.Clone(steps)
+	var measured *contracts.AudioStep
+	for i, step := range steps {
+		if step.Op != contracts.AudioVolume || step.Mode != contracts.VolumeNormalize || step.Measured {
+			continue
+		}
+		loudness, err := audio.Measure(ctx, src, steps[:i])
+		if err != nil {
+			return nil, nil, err
+		}
+		steps[i].GainDb = audio.NormalizeGain(loudness, step.TargetLufs)
+		steps[i].Measured = true
+		if i == len(steps)-1 {
+			measured = &steps[i]
+		}
+	}
+	return steps, measured, nil
 }
 
 // preview is what the browser plays: the file itself when every browser
