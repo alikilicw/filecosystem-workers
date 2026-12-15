@@ -286,7 +286,7 @@ func (w *DocumentWorker) edit(ctx context.Context, msg contracts.JobMessage) (co
 		out, infos, objects, err = w.stamp(ctx, pdf, msg)
 	case contracts.DocCrop:
 		out, infos, objects, err = w.crop(ctx, pdf, msg)
-	case contracts.DocSign:
+	case contracts.DocSign, contracts.DocAddImage:
 		out, infos, objects, err = w.sign(ctx, pdf, msg)
 	case contracts.DocOCR:
 		out, infos, err = w.ocr(ctx, pdf, msg)
@@ -312,6 +312,8 @@ func (w *DocumentWorker) edit(ctx context.Context, msg contracts.JobMessage) (co
 		name = stem(msg.SourceName) + "-cropped.pdf"
 	case contracts.DocSign:
 		name = stem(msg.SourceName) + "-signed.pdf"
+	case contracts.DocAddImage:
+		name = stem(msg.SourceName) + "-with-image.pdf"
 	case contracts.DocOCR:
 		name = stem(msg.SourceName) + "-ocr.pdf"
 	case contracts.DocFlatten:
@@ -492,25 +494,30 @@ func (w *DocumentWorker) crop(ctx context.Context, pdf []byte, msg contracts.Job
 	return out, infos, objects, err
 }
 
-// sign draws the uploaded signature image at each of the step's places.
+// sign draws the uploaded image (a signature, or any picture for
+// add_image) at each of the step's places.
 func (w *DocumentWorker) sign(ctx context.Context, pdf []byte, msg contracts.JobMessage) ([]byte, []contracts.PageInfo, []object, error) {
 	s := msg.DocStep
-	if len(msg.Inputs) != 1 {
-		return nil, nil, nil, fmt.Errorf("sign job has %d images, want 1", len(msg.Inputs))
+	if len(msg.Inputs) == 0 || (s.Op == contracts.DocSign && len(msg.Inputs) != 1) {
+		return nil, nil, nil, fmt.Errorf("%s job has %d images", s.Op, len(msg.Inputs))
 	}
-	image, err := w.download(ctx, msg.Inputs[0].Key, w.maxSource)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("signature: %w", err)
+	images := make([][]byte, len(msg.Inputs))
+	for i, in := range msg.Inputs {
+		image, err := w.download(ctx, in.Key, w.maxSource)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("image %d: %w", i+1, err)
+		}
+		images[i] = image
 	}
 	places := make([]document.Placement, len(s.Places))
 	var touched []int
 	for i, p := range s.Places {
-		places[i] = document.Placement{Page: p.Page, Rect: document.Rect{X: p.Box.X, Y: p.Box.Y, W: p.Box.W, H: p.Box.H}}
+		places[i] = document.Placement{Page: p.Page, Rect: document.Rect{X: p.Box.X, Y: p.Box.Y, W: p.Box.W, H: p.Box.H}, Image: p.Image}
 		if !slices.Contains(touched, p.Page) {
 			touched = append(touched, p.Page)
 		}
 	}
-	out, err := document.Sign(ctx, pdf, image, places)
+	out, err := document.PlaceImages(ctx, pdf, images, places)
 	if err != nil {
 		if errors.Is(err, document.ErrBadImage) {
 			return nil, nil, nil, fmt.Errorf("%w: %w", errUnreadable, err)

@@ -377,6 +377,9 @@ const (
 	// DocSign draws an image (a hand-drawn or typed signature) onto pages.
 	// It is a picture of a signature, not a cryptographic one.
 	DocSign DocStepOp = "sign"
+	// DocAddImage draws an uploaded picture (a logo, a stamp, a photo)
+	// onto pages, the same way DocSign draws a signature.
+	DocAddImage DocStepOp = "add_image"
 	// DocOCR reads scanned pages and lays an invisible text layer over them,
 	// so their words can be searched and copied. The pages look the same, so
 	// their previews are kept.
@@ -443,6 +446,8 @@ const (
 	MinCropSide  = 0.05
 	MinPlaceSide = 0.01
 	MaxPlaces    = 200
+	// MaxPlaceImages is the most different images one add_image step draws.
+	MaxPlaceImages = 10
 )
 
 // MaxOCRPages is the most pages an OCR step reads: each takes seconds.
@@ -465,10 +470,14 @@ type Box struct {
 	H float64 `json:"h" bson:"h"`
 }
 
-// Place is where a sign step draws its image: a page (1-based) and a box.
+// Place is where a sign or add_image step draws an image: a page (1-based)
+// and a box. Image is which of the step's Files it draws (0-based); a sign
+// step has one file, so it is always 0. Places are drawn in order, so a later
+// one on the same page lies on top of an earlier one.
 type Place struct {
-	Page int `json:"page" bson:"page"`
-	Box  Box `json:"box" bson:"box"`
+	Page  int `json:"page" bson:"page"`
+	Box   Box `json:"box" bson:"box"`
+	Image int `json:"image,omitempty" bson:"image,omitempty"`
 }
 
 // NumberPositions are where a page number may go: top or bottom, then left,
@@ -504,6 +513,8 @@ type PageRef struct {
 //	          the pages to crop (1-based, ascending), all when empty
 //	sign      Files: the one image upload to draw; Places: where, at most
 //	          MaxPlaces, each box at least MinPlaceSide each way
+//	add_image as sign, but Files holds up to MaxPlaceImages different images
+//	          and each place says which one it draws
 //	ocr       Langs: what the text is written in, from OCRLanguages; Force:
 //	          read pages that already have text too
 //	word      no fields; the document has at most MaxWordPages pages

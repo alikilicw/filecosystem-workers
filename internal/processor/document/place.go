@@ -25,10 +25,12 @@ func (r Rect) valid() bool {
 	return r.W > 0 && r.H > 0 && r.X >= 0 && r.Y >= 0 && r.X+r.W <= 1+1e-9 && r.Y+r.H <= 1+1e-9
 }
 
-// Placement puts the signature onto one page (1-based) at Rect.
+// Placement puts an image onto one page (1-based) at Rect. Image is which of
+// the images given to PlaceImages it is (0-based).
 type Placement struct {
-	Page int
-	Rect Rect
+	Page  int
+	Rect  Rect
+	Image int
 }
 
 // pageSpace maps a point given as fractions of the page as seen (u right,
@@ -109,12 +111,23 @@ func Crop(ctx context.Context, pdf []byte, rect Rect, pages []int) ([]byte, erro
 }
 
 // Sign draws image (a PNG or JPEG; a PNG keeps its transparency) onto pages,
-// once per placement, upright as the reader sees the page and stretched to
-// the placement's rect. The image is stored once, however many times it is
-// drawn.
+// once per placement; see PlaceImages.
 func Sign(ctx context.Context, pdf, image []byte, places []Placement) ([]byte, error) {
 	if len(places) == 0 {
 		return nil, errors.New("place the signature on at least one page")
+	}
+	return PlaceImages(ctx, pdf, [][]byte{image}, places)
+}
+
+// PlaceImages draws images (each a PNG or JPEG; a PNG keeps its transparency)
+// onto pages,
+// once per placement, upright as the reader sees the page and stretched to
+// the placement's rect. Placements are drawn in order, so a later one on the
+// same page lies over an earlier one. Each image is stored once, however many
+// times it is drawn; one no placement uses is not stored at all.
+func PlaceImages(ctx context.Context, pdf []byte, images [][]byte, places []Placement) ([]byte, error) {
+	if len(places) == 0 {
+		return nil, errors.New("place the image on at least one page")
 	}
 	pctx, err := api.ReadAndValidate(ctx, bytes.NewReader(pdf), config())
 	if err != nil {
@@ -124,24 +137,30 @@ func Sign(ctx context.Context, pdf, image []byte, places []Placement) ([]byte, e
 	if err != nil {
 		return nil, fmt.Errorf("read page sizes: %w", err)
 	}
-	img, _, _, err := model.CreateImageResource(pctx.XRefTable, bytes.NewReader(image))
-	if err != nil {
-		return nil, fmt.Errorf("%w: signature image: %w", ErrBadImage, err)
-	}
-
-	byPage := make(map[int][]Rect)
+	refs := make([]*types.IndirectRef, len(images))
+	byPage := make(map[int][]Placement)
 	var order []int
 	for _, p := range places {
 		if p.Page < 1 || p.Page > len(bounds) {
 			return nil, fmt.Errorf("page %d does not exist", p.Page)
 		}
 		if !p.Rect.valid() {
-			return nil, fmt.Errorf("page %d: the signature is outside the page", p.Page)
+			return nil, fmt.Errorf("page %d: the image is outside the page", p.Page)
+		}
+		if p.Image < 0 || p.Image >= len(images) {
+			return nil, fmt.Errorf("page %d: there is no image %d", p.Page, p.Image)
+		}
+		if refs[p.Image] == nil {
+			ref, _, _, err := model.CreateImageResource(pctx.XRefTable, bytes.NewReader(images[p.Image]))
+			if err != nil {
+				return nil, fmt.Errorf("%w: image %d: %w", ErrBadImage, p.Image+1, err)
+			}
+			refs[p.Image] = ref
 		}
 		if _, ok := byPage[p.Page]; !ok {
 			order = append(order, p.Page)
 		}
-		byPage[p.Page] = append(byPage[p.Page], p.Rect)
+		byPage[p.Page] = append(byPage[p.Page], p)
 	}
 
 	for _, nr := range order {
@@ -153,13 +172,19 @@ func Sign(ctx context.Context, pdf, image []byte, places []Placement) ([]byte, e
 		if err != nil {
 			return nil, fmt.Errorf("page %d: %w", nr, err)
 		}
-		name, err := addXObject(pctx, d, *img)
-		if err != nil {
-			return nil, fmt.Errorf("page %d: %w", nr, err)
-		}
+		// Each image this page uses gets a name in its resources, once.
+		names := make(map[int]string)
 		var draw bytes.Buffer
 		draw.WriteString("\nQ\n")
-		for _, r := range byPage[nr] {
+		for _, p := range byPage[nr] {
+			name, ok := names[p.Image]
+			if !ok {
+				if name, err = addXObject(pctx, d, *refs[p.Image]); err != nil {
+					return nil, fmt.Errorf("page %d: %w", nr, err)
+				}
+				names[p.Image] = name
+			}
+			r := p.Rect
 			// The image's unit square: (0,0) goes to the rect's bottom-left as
 			// seen, (1,0) to its bottom-right and (0,1) to its top-left.
 			ox, oy := space.point(r.X, r.Y+r.H)

@@ -173,6 +173,46 @@ func TestSign(t *testing.T) {
 	}
 }
 
+func TestPlaceImages(t *testing.T) {
+	ctx := context.Background()
+	in := makePDF(t, 2, "A4")
+	other := signaturePNG(t)
+	logo := image.NewNRGBA(image.Rect(0, 0, 10, 10))
+	var b bytes.Buffer
+	if err := png.Encode(&b, logo); err != nil {
+		t.Fatal(err)
+	}
+	unused := []byte("never read: no placement uses it")
+	out, err := PlaceImages(ctx, in, [][]byte{other, b.Bytes(), unused}, []Placement{
+		{Page: 1, Rect: Rect{X: 0.1, Y: 0.1, W: 0.2, H: 0.1}, Image: 1},
+		{Page: 1, Rect: Rect{X: 0.5, Y: 0.5, W: 0.2, H: 0.1}},
+		{Page: 1, Rect: Rect{X: 0.2, Y: 0.2, W: 0.1, H: 0.1}, Image: 1},
+		{Page: 2, Rect: Rect{X: 0, Y: 0, W: 0.5, H: 0.5}, Image: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, x1 := pageContent(t, out, 1)
+	// Image 1 is named first on the page, as it is drawn first, then image 0;
+	// they keep the order they were placed in.
+	if strings.Count(c1, "/FcSig0 Do") != 2 || strings.Count(c1, "/FcSig1 Do") != 1 {
+		t.Errorf("page 1 draws the images wrongly:\n%s", c1)
+	}
+	if i, j := strings.Index(c1, "/FcSig0 Do"), strings.Index(c1, "/FcSig1 Do"); i > j {
+		t.Errorf("page 1 draws the images out of order:\n%s", c1)
+	}
+	if x1["FcSig0"].String() == x1["FcSig1"].String() {
+		t.Errorf("page 1 uses one image for both: %v", x1)
+	}
+	_, x2 := pageContent(t, out, 2)
+	if x2["FcSig0"].String() != x1["FcSig0"].String() {
+		t.Errorf("pages do not share image 1: %v, %v", x1["FcSig0"], x2["FcSig0"])
+	}
+	if _, err := PlaceImages(ctx, in, [][]byte{other}, []Placement{{Page: 1, Rect: Rect{W: 0.1, H: 0.1}, Image: 1}}); err == nil {
+		t.Error("image 1 of 1: no error")
+	}
+}
+
 func TestSignRejects(t *testing.T) {
 	ctx := context.Background()
 	in := makePDF(t, 1, "A4")
