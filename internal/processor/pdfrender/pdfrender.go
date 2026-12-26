@@ -14,11 +14,12 @@ import (
 
 const (
 	// previewLongSide is the long side of a page preview in pixels. The
-	// editor shows pages up to about 1000 CSS pixels tall (the large steps of
-	// its list view), so anything smaller shows as a blur there; the grid's
-	// small tiles downscale the same image. Around 60–120 KB a page as WebP,
+	// editor shows pages up to about 1130 CSS pixels long (its largest zoom),
+	// and screens scaled to 125% or more need more pixels than that; the grid's
+	// small tiles downscale the same image. About 75 KB a page as WebP for a
+	// text document, more with pictures (and twice the bytes and time of 1000),
 	// so a 300-page document is a few tens of megabytes of previews.
-	previewLongSide = 1000
+	previewLongSide = 1600
 	previewQuality  = 72
 	minDPI          = 8
 	maxDPI          = 200

@@ -89,7 +89,7 @@ func TestPreviews(t *testing.T) {
 }
 
 func TestDPIFor(t *testing.T) {
-	if got := dpiFor(Size{595, 842}); got != 86 {
+	if got := dpiFor(Size{595, 842}); got != 137 {
 		t.Fatalf("A4: got %d dpi", got)
 	}
 	// 14400 pt (200 in) is the largest page PDF allows.
