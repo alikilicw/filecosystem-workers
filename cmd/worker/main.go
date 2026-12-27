@@ -55,7 +55,7 @@ func run(log *slog.Logger) error {
 	imageWorker := worker.NewImageWorker(store, broker, processor, log, cfg.MaxSourceBytes, cfg.JobTimeout)
 	// Prefetch matches parallelism so a worker never reserves messages it
 	// cannot start on while another instance sits idle.
-	broker.RegisterConsumer(contracts.QueueImageJobs, cfg.Concurrency, cfg.Concurrency, imageWorker.Handle)
+	broker.RegisterConsumer(contracts.QueueImageJobs, cfg.Concurrency, cfg.Concurrency, imageWorker.Handle, imageWorker.Abandon)
 	// Documents render their pages with the same libvips the image processor
 	// started, so they need no processor of their own.
 	var converter *office.Client
@@ -76,10 +76,10 @@ func run(log *slog.Logger) error {
 		log.Warn("DOCX_URL is not set: PDFs cannot be turned into Word files")
 	}
 	documentWorker := worker.NewDocumentWorker(store, broker, log, cfg.MaxSourceBytes, cfg.JobTimeout, converter, toWord)
-	broker.RegisterConsumer(contracts.QueueDocumentJobs, cfg.DocumentConcurrency, cfg.DocumentConcurrency, documentWorker.Handle)
+	broker.RegisterConsumer(contracts.QueueDocumentJobs, cfg.DocumentConcurrency, cfg.DocumentConcurrency, documentWorker.Handle, documentWorker.Abandon)
 	// Audio runs ffmpeg as a child process, one per job.
 	audioWorker := worker.NewAudioWorker(store, broker, log, cfg.MaxSourceBytes, cfg.JobTimeout)
-	broker.RegisterConsumer(contracts.QueueAudioJobs, cfg.AudioConcurrency, cfg.AudioConcurrency, audioWorker.Handle)
+	broker.RegisterConsumer(contracts.QueueAudioJobs, cfg.AudioConcurrency, cfg.AudioConcurrency, audioWorker.Handle, audioWorker.Abandon)
 
 	if err := broker.Start(ctx); err != nil {
 		return err

@@ -73,6 +73,23 @@ func (w *jobIO) download(ctx context.Context, key string, limit int64) ([]byte, 
 	return data, nil
 }
 
+// Abandon reports a job that kept taking the worker down as failed, so its
+// session is released instead of waiting for its lock to expire.
+func (w *jobIO) Abandon(ctx context.Context, body []byte) error {
+	var msg contracts.JobMessage
+	if err := json.Unmarshal(body, &msg); err != nil || msg.JobID == "" {
+		w.log.Error("abandoned message is not a job", "error", err)
+		return nil // nobody to tell; keeping it would only bring it back
+	}
+	w.log.Error("job abandoned", "job_id", msg.JobID, "kind", msg.Kind, "operation", msg.Operation)
+	return w.publish(ctx, contracts.JobResult{
+		JobID:      msg.JobID,
+		Status:     contracts.StatusFailed,
+		Error:      "the worker stopped while running this job, repeatedly",
+		FinishedAt: time.Now().UTC(),
+	})
+}
+
 func (w *jobIO) publish(ctx context.Context, result contracts.JobResult) error {
 	body, err := json.Marshal(result)
 	if err != nil {

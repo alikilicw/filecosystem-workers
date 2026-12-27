@@ -17,6 +17,14 @@ var ErrNotConnected = errors.New("queue: not connected")
 const (
 	reconnectDelay = 3 * time.Second
 	startupTimeout = 60 * time.Second
+
+	// maxAttempts is how often a job is started before it is given up. Only a
+	// worker that dies, or loses the broker, before it answers uses one up: a
+	// job that fails is reported and never started again.
+	maxAttempts = 3
+	// attemptsHeader counts the attempts that were cut short. A classic queue
+	// only says that a message was delivered before, not how often.
+	attemptsHeader = "x-attempts"
 )
 
 // Handler processes a single delivery. Returning an error nacks the message
@@ -28,6 +36,7 @@ type consumerSpec struct {
 	prefetch    int
 	parallelism int
 	handler     Handler
+	abandon     Handler
 }
 
 // Client owns one AMQP connection and reconnects in the background, so callers
@@ -51,8 +60,9 @@ func New(url string, log *slog.Logger) *Client {
 
 // RegisterConsumer must be called before Start. Consumers are re-attached
 // automatically after every reconnect. parallelism is how many deliveries the
-// consumer handles at the same time.
-func (c *Client) RegisterConsumer(queue string, prefetch, parallelism int, handler Handler) {
+// consumer handles at the same time. abandon reports a job that took the
+// worker down maxAttempts times and will not be started again.
+func (c *Client) RegisterConsumer(queue string, prefetch, parallelism int, handler, abandon Handler) {
 	if parallelism < 1 {
 		parallelism = 1
 	}
@@ -61,6 +71,7 @@ func (c *Client) RegisterConsumer(queue string, prefetch, parallelism int, handl
 		prefetch:    prefetch,
 		parallelism: parallelism,
 		handler:     handler,
+		abandon:     abandon,
 	})
 }
 
@@ -200,12 +211,7 @@ func (c *Client) startConsumer(ctx context.Context, conn *amqp.Connection, spec 
 						if !ok {
 							return
 						}
-						if err := spec.handler(ctx, delivery.Body); err != nil {
-							c.log.Error("message handling failed", "queue", spec.queue, "error", err)
-							_ = delivery.Nack(false, false)
-							continue
-						}
-						_ = delivery.Ack(false)
+						c.deliver(ctx, spec, delivery)
 				}
 			}
 		}()
@@ -218,7 +224,48 @@ func (c *Client) startConsumer(ctx context.Context, conn *amqp.Connection, spec 
 	return nil
 }
 
+// deliver handles one message. One that was delivered before never got an
+// answer, so whatever handled it died: it goes to the back of the queue with
+// the attempt counted, and after maxAttempts it is given up. Without that, a
+// file that crashes the worker would crash it again on every restart.
+func (c *Client) deliver(ctx context.Context, spec consumerSpec, d amqp.Delivery) {
+	if !d.Redelivered {
+		if err := spec.handler(ctx, d.Body); err != nil {
+			c.log.Error("message handling failed", "queue", spec.queue, "error", err)
+			_ = d.Nack(false, false)
+			return
+		}
+		_ = d.Ack(false)
+		return
+	}
+
+	attempts := attemptsOf(d.Headers) + 1
+	var err error
+	if attempts >= maxAttempts {
+		c.log.Error("job given up", "queue", spec.queue, "attempts", attempts)
+		err = spec.abandon(ctx, d.Body)
+	} else {
+		c.log.Warn("job was cut short, trying again", "queue", spec.queue, "attempts", attempts)
+		err = c.publish(ctx, "", spec.queue, d.Body, amqp.Table{attemptsHeader: int32(attempts)})
+	}
+	if err != nil {
+		c.log.Error("redelivered message not handled", "queue", spec.queue, "error", err)
+		_ = d.Nack(false, true)
+		return
+	}
+	_ = d.Ack(false)
+}
+
+func attemptsOf(headers amqp.Table) int {
+	n, _ := headers[attemptsHeader].(int32)
+	return int(n)
+}
+
 func (c *Client) Publish(ctx context.Context, exchange, routingKey string, body []byte) error {
+	return c.publish(ctx, exchange, routingKey, body, nil)
+}
+
+func (c *Client) publish(ctx context.Context, exchange, routingKey string, body []byte, headers amqp.Table) error {
 	c.mu.RLock()
 	ch := c.ch
 	c.mu.RUnlock()
@@ -230,6 +277,7 @@ func (c *Client) Publish(ctx context.Context, exchange, routingKey string, body 
 	defer c.pubMu.Unlock()
 
 	return ch.PublishWithContext(ctx, exchange, routingKey, false, false, amqp.Publishing{
+		Headers:      headers,
 		ContentType:  "application/json",
 		DeliveryMode: amqp.Persistent,
 		Timestamp:    time.Now().UTC(),
