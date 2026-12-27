@@ -1,6 +1,7 @@
 package image
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/alikilicw/filecosystem-workers/internal/contracts"
@@ -129,7 +130,7 @@ func encode(img *vips.ImageRef, anim *contracts.Animation, enc contracts.Encode)
 // runs over the palette quantiser, the only lever a PNG has. It returns the
 // settings it landed on. When even quality 1 is too big, that result is
 // returned and the caller sees the size.
-func encodeUnder(img *vips.ImageRef, anim *contracts.Animation, enc contracts.Encode) ([]byte, contracts.Encode, error) {
+func encodeUnder(ctx context.Context, img *vips.ImageRef, anim *contracts.Animation, enc contracts.Encode) ([]byte, contracts.Encode, error) {
 	if enc.Format == contracts.FormatPNG {
 		enc.Palette = true
 	} else if !contracts.HasQuality(enc.Format) || enc.Lossless {
@@ -141,6 +142,9 @@ func encodeUnder(img *vips.ImageRef, anim *contracts.Animation, enc contracts.En
 	var best []byte
 	bestQuality := 0
 	for low <= high {
+		if err := ctx.Err(); err != nil {
+			return nil, enc, err
+		}
 		mid := (low + high) / 2
 		attempt := enc
 		attempt.Quality = mid

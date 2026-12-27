@@ -5,8 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
 	"strconv"
 
+	"github.com/alikilicw/filecosystem-workers/internal/processor/limits"
 	"github.com/pdfcpu/pdfcpu/pkg/api"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
@@ -151,6 +155,15 @@ func PlaceImages(ctx context.Context, pdf []byte, images [][]byte, places []Plac
 			return nil, fmt.Errorf("page %d: there is no image %d", p.Page, p.Image)
 		}
 		if refs[p.Image] == nil {
+			// pdfcpu decodes the whole image into memory, so its size is
+			// read off the header first.
+			head, _, err := image.DecodeConfig(bytes.NewReader(images[p.Image]))
+			if err != nil {
+				return nil, fmt.Errorf("%w: image %d: %w", ErrBadImage, p.Image+1, err)
+			}
+			if err := limits.Pixels(head.Width, head.Height); err != nil {
+				return nil, fmt.Errorf("image %d: %w", p.Image+1, err)
+			}
 			ref, _, _, err := model.CreateImageResource(pctx.XRefTable, bytes.NewReader(images[p.Image]))
 			if err != nil {
 				return nil, fmt.Errorf("%w: image %d: %w", ErrBadImage, p.Image+1, err)

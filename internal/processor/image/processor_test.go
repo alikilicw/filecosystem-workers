@@ -2,6 +2,7 @@ package image
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"image"
 	"image/color"
@@ -27,7 +28,7 @@ func encodeWith(t *testing.T, data []byte, enc contracts.Encode) []byte {
 
 func sourceOf(t *testing.T, data []byte, mime string) Output {
 	t.Helper()
-	out, err := testProcessor.Source(data, mime)
+	out, err := testProcessor.Source(context.Background(), data, mime)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +40,7 @@ func sourceOf(t *testing.T, data []byte, mime string) Output {
 
 func edit(t *testing.T, src Output, step *contracts.ImageStep, enc contracts.Encode) Output {
 	t.Helper()
-	out, err := testProcessor.Edit(src.Intermediate, src.Animation, step, enc)
+	out, err := testProcessor.Edit(context.Background(), src.Intermediate, src.Animation, step, enc)
 	if err != nil {
 		t.Fatal(err)
 	}

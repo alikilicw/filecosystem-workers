@@ -5,6 +5,7 @@ import (
 	"math"
 
 	"github.com/alikilicw/filecosystem-workers/internal/contracts"
+	"github.com/alikilicw/filecosystem-workers/internal/processor/limits"
 	"github.com/davidbyttow/govips/v2/vips"
 )
 
@@ -33,6 +34,14 @@ func applyStep(img *vips.ImageRef, anim *contracts.Animation, step contracts.Ima
 				return nil, nil, fmt.Errorf("frame %d: %w", i+1, err)
 			}
 			return nil, nil, err
+		}
+		// Every frame comes out the same size, so the first tells how large
+		// the result will be, before any of its pixels are computed.
+		if i == 0 {
+			if err := limits.Pixels(f.Width(), f.Height()*len(frames)); err != nil {
+				closeAll()
+				return nil, nil, err
+			}
 		}
 	}
 

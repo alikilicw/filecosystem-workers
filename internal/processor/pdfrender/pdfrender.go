@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/alikilicw/filecosystem-workers/internal/processor/limits"
 	"github.com/davidbyttow/govips/v2/vips"
 )
 
@@ -117,6 +118,9 @@ func PageImage(ctx context.Context, data []byte, mime string, maxSide int) (out 
 		return nil, 0, 0, fmt.Errorf("read image: %w", err)
 	}
 	defer img.Close()
+	if err := limits.Pixels(img.Width(), img.Height()); err != nil {
+		return nil, 0, 0, err
+	}
 	if err := onePage(img); err != nil {
 		return nil, 0, 0, err
 	}
@@ -164,6 +168,12 @@ func load(pdf []byte, page, dpi int) (*vips.ImageRef, error) {
 	params.Density.Set(dpi)
 	img, err := vips.LoadImageFromBuffer(pdf, params)
 	if err != nil {
+		return nil, err
+	}
+	// The dpi is kept to a sane image for any real page, but it cannot go
+	// low enough for a page that claims to be kilometres wide.
+	if err := limits.Pixels(img.Width(), img.Height()); err != nil {
+		img.Close()
 		return nil, err
 	}
 	if err := onePage(img); err != nil {

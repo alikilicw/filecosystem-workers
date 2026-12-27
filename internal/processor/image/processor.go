@@ -7,10 +7,12 @@
 package image
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 
 	"github.com/alikilicw/filecosystem-workers/internal/contracts"
+	"github.com/alikilicw/filecosystem-workers/internal/processor/limits"
 	"github.com/davidbyttow/govips/v2/vips"
 )
 
@@ -62,7 +64,8 @@ func (p *Processor) Shutdown() { vips.Shutdown() }
 
 // Source opens an upload: it reads how the original was encoded, decodes it
 // once into the intermediate every edit starts from, and makes the preview.
-func (p *Processor) Source(data []byte, mime string) (Output, error) {
+// libvips cannot be interrupted, so ctx is checked between the slow parts.
+func (p *Processor) Source(ctx context.Context, data []byte, mime string) (Output, error) {
 	format := sourceFormat(data, mime)
 
 	params := vips.NewImportParams()
@@ -74,6 +77,9 @@ func (p *Processor) Source(data []byte, mime string) (Output, error) {
 		return Output{}, fmt.Errorf("decode image: %w", err)
 	}
 	defer img.Close()
+	if err := limits.Pixels(img.Width(), img.Height()); err != nil {
+		return Output{}, err
+	}
 
 	anim, err := animationOf(img)
 	if err != nil {
@@ -94,6 +100,9 @@ func (p *Processor) Source(data []byte, mime string) (Output, error) {
 	if err != nil {
 		return Output{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return Output{}, err
+	}
 	preview, err := previewOf(img, anim)
 	if err != nil {
 		return Output{}, err
@@ -111,7 +120,7 @@ func (p *Processor) Source(data []byte, mime string) (Output, error) {
 
 // Edit makes one version from its parent's intermediate: at most one step,
 // then one encode with enc.
-func (p *Processor) Edit(input []byte, anim *contracts.Animation, step *contracts.ImageStep, enc contracts.Encode) (Output, error) {
+func (p *Processor) Edit(ctx context.Context, input []byte, anim *contracts.Animation, step *contracts.ImageStep, enc contracts.Encode) (Output, error) {
 	img, err := vips.NewImageFromBuffer(input)
 	if err != nil {
 		return Output{}, fmt.Errorf("decode intermediate: %w", err)
@@ -131,8 +140,11 @@ func (p *Processor) Edit(input []byte, anim *contracts.Animation, step *contract
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return Output{}, err
+	}
 	if enc.TargetBytes > 0 {
-		out.Result, out.Encode, err = encodeUnder(img, out.Animation, enc)
+		out.Result, out.Encode, err = encodeUnder(ctx, img, out.Animation, enc)
 	} else {
 		out.Result, err = encode(img, out.Animation, enc)
 		out.Encode = enc
@@ -141,6 +153,9 @@ func (p *Processor) Edit(input []byte, anim *contracts.Animation, step *contract
 		return Output{}, err
 	}
 
+	if err := ctx.Err(); err != nil {
+		return Output{}, err
+	}
 	// The preview is made from the encoded result, so it shows what a lossy
 	// format did to the image, not the pixels before it.
 	if out.Preview, err = previewFromFile(out.Result); err != nil {

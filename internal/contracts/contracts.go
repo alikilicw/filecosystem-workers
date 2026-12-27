@@ -340,6 +340,11 @@ type Animation struct {
 	Loop int `json:"loop" bson:"loop"`
 }
 
+// MaxImagePixels is the most pixels an image may have, all the frames of an
+// animation together: a file of a few hundred kilobytes can decode to
+// gigabytes. It fits a 200-megapixel phone photo (16320 x 12240).
+const MaxImagePixels = 200_000_000
+
 // MaxVersions bounds how many edits one session can hold.
 const MaxVersions = 100
 

@@ -104,7 +104,7 @@ func (w *ImageWorker) source(ctx context.Context, msg contracts.JobMessage) (con
 		return contracts.JobResult{}, err
 	}
 	clock.mark("download")
-	out, err := w.processor.Source(data, msg.SourceMime)
+	out, err := w.processor.Source(ctx, data, msg.SourceMime)
 	if err != nil {
 		return contracts.JobResult{}, err
 	}
@@ -155,7 +155,7 @@ func (w *ImageWorker) edit(ctx context.Context, msg contracts.JobMessage) (contr
 		return contracts.JobResult{}, err
 	}
 	clock.mark("download")
-	out, err := w.processor.Edit(data, msg.Animation, msg.Step, *msg.Encode)
+	out, err := w.processor.Edit(ctx, data, msg.Animation, msg.Step, *msg.Encode)
 	if err != nil {
 		return contracts.JobResult{}, err
 	}

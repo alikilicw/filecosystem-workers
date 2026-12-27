@@ -14,6 +14,7 @@ import (
 
 	"github.com/alikilicw/filecosystem-workers/internal/contracts"
 	"github.com/alikilicw/filecosystem-workers/internal/processor/document"
+	"github.com/alikilicw/filecosystem-workers/internal/processor/limits"
 	"github.com/alikilicw/filecosystem-workers/internal/processor/ocr"
 	"github.com/alikilicw/filecosystem-workers/internal/processor/office"
 	"github.com/alikilicw/filecosystem-workers/internal/processor/pdfa"
@@ -720,7 +721,7 @@ func (w *DocumentWorker) repair(ctx context.Context, jobID string, inputs []cont
 // readFailure marks errors that come from the file being unreadable, keeping
 // the more specific encrypted and page-limit causes as they are.
 func readFailure(err error) error {
-	if errors.Is(err, document.ErrEncrypted) || errors.Is(err, document.ErrWrongPassword) || errors.Is(err, document.ErrTooManyPages) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, document.ErrEncrypted) || errors.Is(err, document.ErrWrongPassword) || errors.Is(err, document.ErrTooManyPages) || errors.Is(err, limits.ErrTooManyPixels) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return err
 	}
 	return fmt.Errorf("%w: %w", errUnreadable, err)
