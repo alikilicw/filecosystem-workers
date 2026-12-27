@@ -188,7 +188,7 @@ func (w *DocumentWorker) source(ctx context.Context, msg contracts.JobMessage) (
 	if err != nil && !repaired && damaged(err) {
 		if fixed, ok := w.repair(ctx, msg.JobID, inputs, pdfs, password); ok {
 			pdf, changed, pages, err = openPages(ctx, fixed, password)
-			repaired = err == nil
+			repaired, pdfs = err == nil, fixed
 		}
 	}
 	if err != nil {
@@ -207,11 +207,12 @@ func (w *DocumentWorker) source(ctx context.Context, msg contracts.JobMessage) (
 	}
 	clock.mark("render")
 
+	from := w.origins(ctx, msg.JobID, inputs, pdfs, password, len(pages))
 	infos := make([]contracts.PageInfo, len(pages))
 	objects := make([]object, 0, len(pages)+1)
 	for i, p := range pages {
 		key := pageKey(msg.OutputPrefix, i+1)
-		infos[i] = pageInfo(key, p)
+		infos[i] = pageInfo(key, from[i], p)
 		objects = append(objects, object{key, previews[i], "image/webp", "page.webp"})
 	}
 
@@ -356,6 +357,11 @@ func (w *DocumentWorker) organize(ctx context.Context, pdf []byte, msg contracts
 	if err != nil {
 		return nil, nil, err
 	}
+	if msg.DocStep.SameWidth {
+		if out, _, err = document.SameWidth(ctx, out); err != nil {
+			return nil, nil, fmt.Errorf("same width: %w", err)
+		}
+	}
 	pages, err := document.Inspect(ctx, out)
 	if err != nil {
 		return nil, nil, err
@@ -365,7 +371,7 @@ func (w *DocumentWorker) organize(ctx context.Context, pdf []byte, msg contracts
 	}
 	infos := make([]contracts.PageInfo, len(pages))
 	for i, p := range pages {
-		infos[i] = pageInfo(msg.Pages[refs[i].Page-1].PreviewKey, p)
+		infos[i] = sameInfo(msg.Pages[refs[i].Page-1], p)
 	}
 	return out, infos, nil
 }
@@ -393,7 +399,7 @@ func (w *DocumentWorker) compress(ctx context.Context, pdf []byte, msg contracts
 		"changed", res.Changed, "bytes_in", len(pdf), "bytes_out", len(res.PDF))
 	infos := make([]contracts.PageInfo, len(pages))
 	for i, p := range pages {
-		infos[i] = pageInfo(msg.Pages[i].PreviewKey, p)
+		infos[i] = sameInfo(msg.Pages[i], p)
 	}
 	return res.PDF, infos, nil
 }
@@ -415,7 +421,7 @@ func (w *DocumentWorker) ocr(ctx context.Context, pdf []byte, msg contracts.JobM
 	w.log.Info("read text", "job_id", msg.JobID, "langs", msg.DocStep.Langs, "pages_read", len(res.Read), "pages", len(pages))
 	infos := make([]contracts.PageInfo, len(pages))
 	for i, p := range pages {
-		infos[i] = pageInfo(msg.Pages[i].PreviewKey, p)
+		infos[i] = sameInfo(msg.Pages[i], p)
 	}
 	return res.PDF, infos, nil
 }
@@ -553,12 +559,12 @@ func (w *DocumentWorker) redraw(ctx context.Context, out []byte, msg contracts.J
 	}
 	infos := make([]contracts.PageInfo, len(pages))
 	for i, p := range pages {
-		infos[i] = pageInfo(msg.Pages[i].PreviewKey, p)
+		infos[i] = sameInfo(msg.Pages[i], p)
 	}
 	objects := make([]object, len(changed))
 	for i, nr := range changed {
 		key := pageKey(msg.OutputPrefix, nr)
-		infos[nr-1] = pageInfo(key, pages[nr-1])
+		infos[nr-1] = pageInfo(key, msg.Pages[nr-1].File, pages[nr-1])
 		objects[i] = object{key, previews[i], "image/webp", "page.webp"}
 	}
 	return infos, objects, nil
@@ -600,18 +606,19 @@ func (w *DocumentWorker) insert(ctx context.Context, pdf []byte, msg contracts.J
 		return nil, nil, nil, err
 	}
 
+	from := w.origins(ctx, msg.JobID, msg.Inputs, others, msg.DocStep.Password, added)
 	infos := make([]contracts.PageInfo, len(pages))
 	objects := make([]object, 0, added)
 	for i, p := range pages {
 		switch {
 		case i < at:
-			infos[i] = pageInfo(msg.Pages[i].PreviewKey, p)
+			infos[i] = sameInfo(msg.Pages[i], p)
 		case i < at+added:
 			key := pageKey(msg.OutputPrefix, i+1)
-			infos[i] = pageInfo(key, p)
+			infos[i] = pageInfo(key, from[i-at], p)
 			objects = append(objects, object{key, previews[i-at], "image/webp", "page.webp"})
 		default:
-			infos[i] = pageInfo(msg.Pages[i-added].PreviewKey, p)
+			infos[i] = sameInfo(msg.Pages[i-added], p)
 		}
 	}
 	return out, infos, objects, nil
@@ -727,8 +734,41 @@ func readFailure(err error) error {
 	return fmt.Errorf("%w: %w", errUnreadable, err)
 }
 
-func pageInfo(previewKey string, p document.Page) contracts.PageInfo {
-	return contracts.PageInfo{PreviewKey: previewKey, Width: p.Width, Height: p.Height, Rotate: p.Rotate}
+// pageInfo describes a page made from the upload file.
+func pageInfo(previewKey, file string, p document.Page) contracts.PageInfo {
+	return contracts.PageInfo{PreviewKey: previewKey, Width: p.Width, Height: p.Height, Rotate: p.Rotate, File: file}
+}
+
+// sameInfo describes a page that is still the parent's: its preview and the
+// upload it came from are the parent's too.
+func sameInfo(parent contracts.PageInfo, p document.Page) contracts.PageInfo {
+	return pageInfo(parent.PreviewKey, parent.File, p)
+}
+
+// origins is the id of the upload behind each of the pages pdfs, one per
+// input, make together. It only labels the pages, so when they cannot be
+// told apart the job goes on without: the ids are then empty.
+func (w *DocumentWorker) origins(ctx context.Context, jobID string, inputs []contracts.Input, pdfs [][]byte, password string, pages int) []string {
+	out := make([]string, 0, pages)
+	if len(inputs) == 1 {
+		for range pages {
+			out = append(out, inputs[0].ID)
+		}
+		return out
+	}
+	counts, err := document.Counts(ctx, pdfs, password)
+	if err == nil && len(counts) == len(inputs) {
+		for i, n := range counts {
+			for range n {
+				out = append(out, inputs[i].ID)
+			}
+		}
+	}
+	if len(out) != pages {
+		w.log.Warn("cannot tell which file each page came from", "job_id", jobID, "pages", pages, "counted", len(out), "error", err)
+		return make([]string, pages)
+	}
+	return out
 }
 
 func pageKey(prefix string, page int) string {

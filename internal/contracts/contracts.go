@@ -499,7 +499,7 @@ type PageRef struct {
 // DocumentStep is one edit to a document. Which fields apply depends on Op:
 //
 //	organize  Pages: the new page list, in order; a parent page left out is
-//	          dropped
+//	          dropped; SameWidth: scale every page to the first one's width
 //	insert    Files: the uploads whose pages go in, in order; At: how many of
 //	          the parent's pages come before them (0 puts them first);
 //	          Password: opens those of the files that are encrypted PDFs
@@ -527,15 +527,16 @@ type PageRef struct {
 //	flatten   no fields
 //	pdfa      no fields
 type DocumentStep struct {
-	Op     DocStepOp `json:"op" bson:"op"`
-	Pages  []PageRef `json:"pages,omitempty" bson:"pages,omitempty"`
-	Files  []string  `json:"files,omitempty" bson:"files,omitempty"`
-	At     int       `json:"at,omitempty" bson:"at,omitempty"`
-	Cuts   []int     `json:"cuts,omitempty" bson:"cuts,omitempty"`
-	Select []int     `json:"select,omitempty" bson:"select,omitempty"`
-	Format string    `json:"format,omitempty" bson:"format,omitempty"`
-	DPI    int       `json:"dpi,omitempty" bson:"dpi,omitempty"`
-	Level  string    `json:"level,omitempty" bson:"level,omitempty"`
+	Op        DocStepOp `json:"op" bson:"op"`
+	Pages     []PageRef `json:"pages,omitempty" bson:"pages,omitempty"`
+	SameWidth bool      `json:"same_width,omitempty" bson:"same_width,omitempty"`
+	Files     []string  `json:"files,omitempty" bson:"files,omitempty"`
+	At        int       `json:"at,omitempty" bson:"at,omitempty"`
+	Cuts      []int     `json:"cuts,omitempty" bson:"cuts,omitempty"`
+	Select    []int     `json:"select,omitempty" bson:"select,omitempty"`
+	Format    string    `json:"format,omitempty" bson:"format,omitempty"`
+	DPI       int       `json:"dpi,omitempty" bson:"dpi,omitempty"`
+	Level     string    `json:"level,omitempty" bson:"level,omitempty"`
 
 	Text      string  `json:"text,omitempty" bson:"text,omitempty"`
 	Position  string  `json:"position,omitempty" bson:"position,omitempty"`
@@ -558,12 +559,14 @@ type DocumentStep struct {
 // PageInfo is one page of a document version. The preview is always drawn
 // upright, with the page's own rotation taken out, and Rotate is how far it
 // must be turned clockwise to show the page as a reader sees it. Width and
-// Height are the unrotated page in PDF points.
+// Height are the unrotated page in PDF points. File is the id of the upload
+// the page came from, empty when it is not known.
 type PageInfo struct {
 	PreviewKey string  `json:"preview_key" bson:"preview_key"`
 	Width      float64 `json:"width" bson:"width"`
 	Height     float64 `json:"height" bson:"height"`
 	Rotate     int     `json:"rotate,omitempty" bson:"rotate,omitempty"`
+	File       string  `json:"file,omitempty" bson:"file,omitempty"`
 }
 
 // Failure codes a worker attaches to a failed result when the cause is the
@@ -901,6 +904,8 @@ func abs(v int) int {
 // Input is one stored file a job reads besides InputKey. A document may be
 // opened from images as well as PDFs: each image becomes a page.
 type Input struct {
+	// ID is the upload's, which the pages made from it carry (PageInfo.File).
+	ID   string `json:"id,omitempty"`
 	Key  string `json:"key"`
 	Name string `json:"name"`
 	Mime string `json:"mime"`
