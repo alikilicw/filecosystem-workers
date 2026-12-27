@@ -180,7 +180,7 @@ func TestInsert(t *testing.T) {
 		{1, []bool{false, true, false}},
 		{2, []bool{false, false, true}},
 	} {
-		out, err := Insert(ctx, base, [][]byte{extra}, tc.at, 300)
+		out, err := Insert(ctx, base, [][]byte{extra}, "", tc.at, 300)
 		if err != nil {
 			t.Fatalf("at %d: %v", tc.at, err)
 		}
@@ -195,11 +195,37 @@ func TestInsert(t *testing.T) {
 		}
 	}
 
-	if _, err := Insert(ctx, base, [][]byte{extra}, 3, 300); err == nil {
+	if _, err := Insert(ctx, base, [][]byte{extra}, "", 3, 300); err == nil {
 		t.Fatal("inserting past the end must fail")
 	}
-	if _, err := Insert(ctx, base, [][]byte{extra}, 0, 2); !errors.Is(err, ErrTooManyPages) {
+	if _, err := Insert(ctx, base, [][]byte{extra}, "", 0, 2); !errors.Is(err, ErrTooManyPages) {
 		t.Fatalf("want ErrTooManyPages, got %v", err)
+	}
+}
+
+func TestInsertWithPassword(t *testing.T) {
+	ctx := context.Background()
+	base, open := makePDF(t, 2, "A4"), makePDF(t, 1, "A5")
+	var buf bytes.Buffer
+	if err := api.Encrypt(ctx, bytes.NewReader(open), &buf, model.NewAESConfiguration("secret", "owner", 256)); err != nil {
+		t.Fatal(err)
+	}
+	locked := buf.Bytes()
+
+	if _, err := Insert(ctx, base, [][]byte{locked}, "", 2, 300); !errors.Is(err, ErrEncrypted) {
+		t.Fatalf("want ErrEncrypted, got %v", err)
+	}
+	if _, err := Insert(ctx, base, [][]byte{locked}, "nope", 2, 300); !errors.Is(err, ErrWrongPassword) {
+		t.Fatalf("want ErrWrongPassword, got %v", err)
+	}
+	// The password applies to the encrypted file only.
+	out, err := Insert(ctx, base, [][]byte{open, locked}, "secret", 2, 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages := inspect(t, out)
+	if len(pages) != 4 || !isA5(pages[2]) || !isA5(pages[3]) {
+		t.Fatalf("want the two A5 pages at the end, got %+v", pages)
 	}
 }
 

@@ -501,7 +501,8 @@ type PageRef struct {
 //	organize  Pages: the new page list, in order; a parent page left out is
 //	          dropped
 //	insert    Files: the uploads whose pages go in, in order; At: how many of
-//	          the parent's pages come before them (0 puts them first)
+//	          the parent's pages come before them (0 puts them first);
+//	          Password: opens those of the files that are encrypted PDFs
 //	split     Cuts: the pages each part but the last ends on, ascending
 //	images    Select: the pages to draw (1-based, ascending), all when empty;
 //	          Format "jpeg" or "png"; DPI between MinImageDPI and MaxImageDPI

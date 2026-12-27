@@ -286,8 +286,9 @@ func Organize(ctx context.Context, pdf []byte, refs []Ref) ([]byte, error) {
 	return write(ctx, dst)
 }
 
-// Insert puts the pages of others into pdf after its first at pages.
-func Insert(ctx context.Context, pdf []byte, others [][]byte, at, maxPages int) ([]byte, error) {
+// Insert puts the pages of others into pdf after its first at pages. password
+// opens those that are encrypted, as in Open.
+func Insert(ctx context.Context, pdf []byte, others [][]byte, password string, at, maxPages int) ([]byte, error) {
 	if len(others) == 0 {
 		return nil, errors.New("nothing to insert")
 	}
@@ -301,7 +302,7 @@ func Insert(ctx context.Context, pdf []byte, others [][]byte, at, maxPages int) 
 
 	readers := []io.ReadSeeker{bytes.NewReader(pdf)}
 	for i, o := range others {
-		p, _, err := plain(ctx, o, "")
+		p, _, err := plain(ctx, o, password)
 		if err != nil {
 			return nil, fmt.Errorf("file %d: %w", i+1, err)
 		}

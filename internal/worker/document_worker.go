@@ -578,7 +578,7 @@ func (w *DocumentWorker) insert(ctx context.Context, pdf []byte, msg contracts.J
 		return nil, nil, nil, err
 	}
 	at := msg.DocStep.At
-	out, err := document.Insert(ctx, pdf, others, at, contracts.MaxDocumentPages)
+	out, err := document.Insert(ctx, pdf, others, msg.DocStep.Password, at, contracts.MaxDocumentPages)
 	if err != nil {
 		return nil, nil, nil, readFailure(err)
 	}
