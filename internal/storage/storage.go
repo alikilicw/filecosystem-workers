@@ -78,6 +78,10 @@ func (s *Storage) EnsureBucket(ctx context.Context) error {
 	}
 }
 
+// cacheControl keeps files out of the CDN's cache, so a deleted one is gone
+// there too. It matches CacheControl in the API's storage package.
+const cacheControl = "private, max-age=300"
+
 // Put stores an object. A non-empty downloadName is saved in an inline
 // Content-Disposition: browsers open the file, and use that name when the
 // user saves it. Download links switch it to attachment per request.
@@ -88,6 +92,7 @@ func (s *Storage) Put(ctx context.Context, key string, body io.Reader, size int6
 		Body:          body,
 		ContentLength: aws.Int64(size),
 		ContentType:   aws.String(contentType),
+		CacheControl:  aws.String(cacheControl),
 	}
 	if downloadName != "" {
 		in.ContentDisposition = aws.String(inline(downloadName))
