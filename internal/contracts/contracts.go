@@ -721,10 +721,9 @@ type AudioEncode struct {
 
 // AudioInfo is what a worker measured about an audio version.
 type AudioInfo struct {
-	DurationMs int64  `json:"duration_ms" bson:"duration_ms"`
-	SampleRate int    `json:"sample_rate" bson:"sample_rate"`
-	Channels   int    `json:"channels" bson:"channels"`
-	Codec      string `json:"codec" bson:"codec"`
+	DurationMs int64 `json:"duration_ms" bson:"duration_ms"`
+	SampleRate int   `json:"sample_rate" bson:"sample_rate"`
+	Channels   int   `json:"channels" bson:"channels"`
 	// Bitrate is the file's average, in kbit/s.
 	Bitrate int `json:"bitrate,omitempty" bson:"bitrate,omitempty"`
 	// Peaks is the waveform: AudioPeaks values between 0 and 255, each the
@@ -917,12 +916,8 @@ type Input struct {
 // JobMessage is published by the API and consumed by a worker.
 type JobMessage struct {
 	JobID      string    `json:"job_id"`
-	FileID     string    `json:"file_id"`
-	SessionID  string    `json:"session_id"`
-	Seq        int       `json:"seq"`
 	Kind       Kind      `json:"kind"`
 	Operation  Operation `json:"operation"`
-	SourceKey  string    `json:"source_key"`
 	SourceName string    `json:"source_name"`
 	SourceMime string    `json:"source_mime"`
 	// InputKey is what the job starts from: the original for OpSource, the
@@ -956,8 +951,7 @@ type JobMessage struct {
 	// AudioEncode is how an OpEdit audio job writes its result.
 	AudioEncode *AudioEncode `json:"audio_encode,omitempty"`
 	// OutputPrefix is where the job stores what it makes, ending in "/".
-	OutputPrefix string    `json:"output_prefix"`
-	CreatedAt    time.Time `json:"created_at"`
+	OutputPrefix string `json:"output_prefix"`
 }
 
 // JobResult is published by a worker once processing finishes and consumed by

@@ -338,7 +338,6 @@ func info(p audio.Probe, durationMs int64, peaks []int) *contracts.AudioInfo {
 		DurationMs: durationMs,
 		SampleRate: p.SampleRate,
 		Channels:   p.Channels,
-		Codec:      p.Codec,
 		Bitrate:    p.Bitrate,
 		Peaks:      peaks,
 	}
